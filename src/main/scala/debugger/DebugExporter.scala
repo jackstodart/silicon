@@ -6,12 +6,12 @@ import org.jgrapht.graph.{DefaultDirectedGraph, DefaultEdge}
 import org.jgrapht.traverse.TopologicalOrderIterator
 import viper.silicon.common.collections.immutable.InsertionOrderedSet
 import viper.silicon.debugger.ExportUtils._
-import viper.silicon.debugger.debugger.AnyDebugNode
-import viper.silicon.interfaces.state.Chunk
+import viper.silicon.debugger.AnyDebugNode
 import viper.silicon.{Map, resources}
 import viper.silicon.resources.{FieldID, PredicateID}
-import viper.silicon.state.State.{DebugOldHeaps, HeapLabel, TemporaryRecord}
+import viper.silicon.state.State.{DebugOldHeaps, TemporaryRecord}
 import viper.silicon.state._
+import viper.silicon.state.chunks._
 import viper.silicon.state.terms.sorts.FieldValueFunction
 import viper.silicon.state.terms.{Sort, Term, sorts}
 import viper.silicon.verifier.Verifier
@@ -23,6 +23,7 @@ import viper.silver.utility.Common.Rational
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
+import scala.annotation.tailrec
 import scala.collection.mutable.{ArrayBuffer, Set => MSet}
 import scala.collection.{immutable, mutable}
 import scala.io.StdIn.readLine
@@ -94,19 +95,18 @@ class Translator(val obl: ProofObligation, val filename: String) {
   private val printedAssumptions = mutable.Set[String]()
 
   // Maps each debug heap label to its dominant heap label
-  private val heapLabelMap: Map[String, String] =
+  private val heapLabelMap: Map[String, HeapLabel] =
     ExportUtils.heapLabelMap(state.debugOldHeaps, state.temporaryHeapRecord)
-  private val currentHeapLabel: String = obl.v.getDebugHeapLabel(obl.s).getOrElse("currentHeapMissing")
-  private val currentDomHeapLabel: String = heapLabelMap.getOrElse(currentHeapLabel, currentHeapLabel)
+  private val currentHeapLabel: HeapLabel = obl.v.getDebugHeapLabel(obl.s).getOrElse(NamedLabel("currentHeapMissing"))
+  private val currentDomHeapLabel: HeapLabel = heapLabelMap.getOrElse(currentHeapLabel.label, currentHeapLabel)
   private val isabelleCurrentHeap = "h\\<^sub>c"
-  private val DebugHeapLabel = "debug@(\\d+)".r
 
   // Debug labels "debug@N" are written as h_N. Named labels are kept as is.
   // The current heap (or any label whose dominant heap is the current heap) is written as isabelleCurrentHeap.
-  private def printHeapLabel(label: String): String = label match {
+  private def printHeapLabel(label: HeapLabel): String = label match {
     case l if l == currentHeapLabel || l == currentDomHeapLabel => isabelleCurrentHeap
-    case DebugHeapLabel(n) => "h" + n.map(d => s"\\<^sub>$d").mkString
-    case _ => label
+    case DebugLabel(n) => s"h\\<^sub>$n"
+    case _ => label.label
   }
 
   // Definitions of fresh variables Silicon introduced, keyed by the fresh variable's term.
@@ -148,8 +148,8 @@ class Translator(val obl: ProofObligation, val filename: String) {
   }
 
   private val heapsInCreationOrder: Seq[(HeapLabel, HeapRecord)] = {
-    val (debugHeaps, labelledHeaps) = state.debugOldHeaps.toSeq.partition(h => DebugHeapLabel.matches(h._1))
-    debugHeaps.sortBy { case (DebugHeapLabel(n), _) => n.toInt } ++ labelledHeaps.sortBy(_._1)
+    val (labelledHeaps, debugHeaps) = state.debugOldHeaps.toSeq.partition(_._1.isInstanceOf[NamedLabel])
+    debugHeaps.sortBy { case (DebugLabel(n), _) => n } ++ labelledHeaps.sortBy(_._1.label)
   }
 
   /** `fieldVarDefinitions` maps terms that are fresh variable definitions to their first heap occurrence.
@@ -162,15 +162,15 @@ class Translator(val obl: ProofObligation, val filename: String) {
     */
   private val (fieldVarDefinitions: immutable.Map[Term, (BasicChunk, HeapLabel)],
                predicateChunks: immutable.Map[Term, (BasicChunk, HeapLabel)],
-               qfcSnapMapRenamings: immutable.Map[Term, (QuantifiedFieldChunk, String)],
                singletonQFCs: immutable.Map[Term, (QuantifiedFieldChunk, HeapLabel)],
-               quantPredChunks: immutable.Map[Term, (QuantifiedPredicateChunk, String)],
+               qfcSnapMapRenamings: immutable.Map[Term, (QuantifiedFieldChunk, String)],
+               quantPredChunks: immutable.Map[Term, (QuantifiedPredicateChunk, HeapLabel)],
                usedVarDefinitions: immutable.Set[FreshVarDefinition]) = {
     val fields = mutable.Map[Term, (BasicChunk, HeapLabel)]()
     val predicates = mutable.Map[Term, (BasicChunk, HeapLabel)]()
+    val singletons = mutable.Map[Term, (QuantifiedFieldChunk, HeapLabel)]()
     val quantFields = mutable.Map[Term, (QuantifiedFieldChunk, String)]()
     val qfcCounter: mutable.Map[String, Int] = mutable.Map(program.fields.map(_.name).map((_, 0)): _*)
-    val singletons = mutable.Map[Term, (QuantifiedFieldChunk, HeapLabel)]()
     val quantPredicates = mutable.Map[Term, (QuantifiedPredicateChunk, HeapLabel)]()
     val usedDefs = mutable.Set[FreshVarDefinition]()
 
@@ -204,10 +204,10 @@ class Translator(val obl: ProofObligation, val filename: String) {
         }
       }
     }
-    (fields.toMap, predicates.toMap, quantFields.toMap, singletons.toMap, quantPredicates.toMap, usedDefs.toSet)
+    (fields.toMap, predicates.toMap, singletons.toMap, quantFields.toMap, quantPredicates.toMap, usedDefs.toSet)
   }
 
-  private val fieldReplacementsByName: immutable.Map[String, (BasicChunk, String)] =
+  private val fieldReplacementsByName: immutable.Map[String, (BasicChunk, HeapLabel)] =
     fieldVarDefinitions.collect { case (terms.Var(id, _, _), loc) => nameWithoutVersion(id.name) -> loc }
 
 
@@ -424,14 +424,14 @@ class Translator(val obl: ProofObligation, val filename: String) {
     // Ignore any heaps (e.g. debug@0) from the precondition that are not "old"
     val heapsExclPreOld = state.debugOldHeaps.filter { case (label, record) =>
       // Remove heaps inhale pre heaps that aren't labelled 'old'
-      (record.cause != InhalePre || label == Verifier.PRE_STATE_LABEL) &&
+      (record.cause != InhalePre || label.label == Verifier.PRE_STATE_LABEL) &&
       // Remove heaps generated by checking loop invariants
       record.cause != ExhaleInv }
     for ((label, record) <- heapsExclPreOld) {
       if (label == currentHeapLabel) strings += s"  (* Current heap *)"
       else {
         label match {
-          case DebugHeapLabel(n) => strings += s"  (* Heap $n *)"
+          case DebugLabel(n) => strings += s"  (* Heap $n *)"
           case _ => strings += s"  (* Heap $label *)"
         }
       }
@@ -443,18 +443,18 @@ class Translator(val obl: ProofObligation, val filename: String) {
 
   // Returns the location of a chunk, e.g. "heap:x.f".
   // NOTE: assumes permission is positive.
-  private def basicFieldChunkLocation(chunk: BasicChunk, heapLabel: String): String = {
+  private def basicFieldChunkLocation(chunk: BasicChunk, heapLabel: HeapLabel): String = {
     assert(chunk.resourceID == FieldID, "basicFieldChunkLocation got the wrong chunk...")
     val ref = chunk.argsExp match {
       // I think it should always have an argsExp ???
       case Some(args) => translateExp(args.head, parenthesisLevel = 100)
       case None => translateTerm(chunk.args.head, parenthesisLevel = 100)
     }
-    val domHeapLabel = heapLabelMap.getOrElse(heapLabel, "missing:"+heapLabel)
+    val domHeapLabel = heapLabelMap.getOrElse(heapLabel.label, MissingLabel)
     fieldAccess(chunk.id.name, printHeapLabel(domHeapLabel), ref)
   }
 
-  private def translateChunk(chunk: Chunk, heapLabel: String, idx: Int): Unit = {
+  private def translateChunk(chunk: Chunk, heapLabel: HeapLabel, idx: Int): Unit = {
     chunk match {
       case basic: BasicChunk =>
         basic.resourceID match {
@@ -466,10 +466,10 @@ class Translator(val obl: ProofObligation, val filename: String) {
     }
   }
 
-  private def translateBFC(chunk: BasicChunk, heapLabel: String, idx: Int): Unit = {
+  private def translateBFC(chunk: BasicChunk, heapLabel: HeapLabel, idx: Int): Unit = {
     require(chunk.args.length == 1, "Method translateChunk expected FieldChunk to have exactly one arg.")
     val assumptionName = s"${printHeapLabel(heapLabel)}_$idx"
-    val locString = basicFieldChunkLocation(chunk, heapLabelMap(heapLabel)) // TODO: Idk what this is, simplify
+    val locString = basicFieldChunkLocation(chunk, heapLabelMap(heapLabel.label)) // TODO: Idk what this is, simplify
     val valueString = freshVarDefinitions.get(chunk.args.head) match {
       case Some(varDef) =>
         translateExp(varDef.rhsNew)
@@ -487,10 +487,10 @@ class Translator(val obl: ProofObligation, val filename: String) {
     }
   }
 
-  private def translateBPC(chunk: BasicChunk, heapLabel: String, idx: Int): Unit = {
+  private def translateBPC(chunk: BasicChunk, heapLabel: HeapLabel, idx: Int): Unit = {
     def predSnapInOtherHeap(s: Term): Boolean = (predicateChunks contains s) && predicateChunks(s)._2 != heapLabel
 
-    val domHeap = printHeapLabel(heapLabelMap(heapLabel))
+    val domHeap = printHeapLabel(heapLabelMap(heapLabel.label))
     val args = chunk.args.map(translateTerm(_))
     val chunkString = predicateAccess(chunk.id.name, domHeap, args)
     val predEq = if (predSnapInOtherHeap(chunk.snap)) {
@@ -501,8 +501,8 @@ class Translator(val obl: ProofObligation, val filename: String) {
     strings += s"  assumes ${printHeapLabel(heapLabel)}_$idx: \"$chunkString$predEq\""
   }
 
-  private def translateQFC(qfc: QuantifiedFieldChunk, heapLabel: String, idx: Int): Unit = {
-    val domLabel = heapLabelMap(heapLabel)
+  private def translateQFC(qfc: QuantifiedFieldChunk, heapLabel: HeapLabel, idx: Int): Unit = {
+    val domLabel = heapLabelMap(heapLabel.label)
 
     qfc.singletonRcvrExp match {
       case Some(rcvr) =>
@@ -511,7 +511,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
         val permCond = permCondSimpExp(perm)
         val permCondString = permCond match {
           case _: ast.TrueLit => ""
-          case _ => translateExp(permCond, oldHeapLabel = Some(domLabel)) + " \\<Longrightarrow> "
+          case _ => translateExp(permCond, oldHeapLabel = Some(domLabel.label)) + " \\<Longrightarrow> "
         }
         val rcvrString = translateExp(rcvr2, parenthesisLevel = 100)
         val default = translateTerm(qfc.fvf)
@@ -530,10 +530,10 @@ class Translator(val obl: ProofObligation, val filename: String) {
           yield translateExp(e, parenthesisLevel = 100, newRenames)).getOrElse("missingInvExp")
         val varString = argStringWithTypes(quantifiedVars, includeHeap = false)
         val freeRef = safeString(qfc.quantifiedVarExps.get.head.name)
-        val condString = translateExp(qfc.conditionExp.get, oldHeapLabel = Some(heapLabel), renames = newRenames) + s" $META_ARR"
+        val condString = translateExp(qfc.conditionExp.get, oldHeapLabel = Some(heapLabel.label), renames = newRenames) + s" $META_ARR"
         val permCond = permCondSimpExp(qfc.permValueExp.get) match {
           case ast.TrueLit() => ""
-          case e => translateExp(e, oldHeapLabel = Some(domLabel), renames = newRenames) + " \\<longrightarrow> "
+          case e => translateExp(e, oldHeapLabel = Some(domLabel.label), renames = newRenames) + " \\<longrightarrow> "
         }
         val field = fieldAccess(qfc.id.name, printHeapLabel(domLabel), freeRef)
         val default = qfcSnapMapRenamings.get(qfc.fvf) match {
@@ -545,9 +545,9 @@ class Translator(val obl: ProofObligation, val filename: String) {
     }
   }
 
-  private def translateQPC(qpc: QuantifiedPredicateChunk, heapLabel: String, idx: Int): Unit = {
+  private def translateQPC(qpc: QuantifiedPredicateChunk, heapLabel: HeapLabel, idx: Int): Unit = {
     def predSnapInOtherHeap(s: Term): Boolean = (predicateChunks contains s) && predicateChunks(s)._2 != heapLabel
-    val domLabel = heapLabelMap(heapLabel)
+    val domLabel = heapLabelMap(heapLabel.label)
 
     val condString = translateTerm(terms.And(qpc.condition, permCondSimplified(qpc.permValue)))
     val argList = qpc.quantifiedVars.map(_.id.name)
@@ -600,7 +600,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
         val function = program.findFunction(debugPre.funExp.funcname)
         if (function.pres.nonEmpty) {
           val domHeapLabel = if (!function.isPure)
-            printHeapLabel(heapLabelMap.getOrElse(debugPre.heapLabel, debugPre.heapLabel)) + " "
+            printHeapLabel(heapLabelMap.getOrElse(debugPre.heapLabel.label, debugPre.heapLabel)) + " "
           else ""
           val assumptionString = s"${debugPre.funExp.funcname}_pre $domHeapLabel" +
             debugPre.finalArgs.get.map(translateExp(_, parenthesisLevel = 100, renames = renames)).mkString(" ")
@@ -613,7 +613,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
         quantifier.children.toSeq.sortBy(_.id) foreach {
           translateDebugNode(_, prefix + qvarString, suffix, newRenames, inAux = inAux) }
       case implication: DebugImplication =>
-        val LHS = if (implication.isInternal) translateTerm(implication.term, renames = renames)
+        val LHS = if (implication.isInternal) translateTerm(implication.condTerm, renames = renames)
         else translateExp(implication.finalExp.get, renames = renames)
         implication.children.toSeq.sortBy(_.id) foreach {
           translateDebugNode(_, prefix + s"$LHS \\<longrightarrow> (", ")" + suffix, renames, inAux = inAux) }
@@ -645,7 +645,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
       return wrap(basicFieldChunkLocation(chunk, heapLabel), 100)
     } else if (singletonQFCs contains term) {
       val (chunk, heapLabel) = singletonQFCs(term)
-      val location = fieldAccess(chunk.id.name, heapLabel, translateExp(chunk.singletonRcvrExp.get))
+      val location = fieldAccess(chunk.id.name, printHeapLabel(heapLabel), translateExp(chunk.singletonRcvrExp.get))
       return wrap(location, 100)
     }
 
@@ -1488,7 +1488,7 @@ object ExportUtils {
 
   // Maps each debug heap label to its dominant heap label, possibly itself.
   // E.g. all heaps generated while inhaling preconditions are dominated by "old".
-  def heapLabelMap(debugHeaps: DebugOldHeaps, tempHeaps: Option[TemporaryRecord]): Map[String, String] = {
+  def heapLabelMap(debugHeaps: DebugOldHeaps, tempHeaps: Option[TemporaryRecord]): Map[String, HeapLabel] = {
     def isFold(heapCause: HeapCause): Boolean = {
       heapCause match {
         case ExecStmt(s) => s match {
@@ -1500,19 +1500,20 @@ object ExportUtils {
       }
     }
 
-    // follows fold/unfold parents
-    def equiParent(label: String): String = {
+    // follows fold/unfold parents to find the earliest
+    @tailrec
+    def equiParent(label: HeapLabel): HeapLabel = {
       val heapRecord = debugHeaps(label)
       if (isFold(heapRecord.cause)) equiParent(heapRecord.parentLabel) else label
     }
 
     // Maps key heaps to their labelled children, when relevant, including old heaps
     val labelledHeapsMap = debugHeaps.collect {
-      case (label, record) if record.cause == CreateLabel && equiParent(label).contains("debug@") =>
+      case (label, record) if record.cause == CreateLabel && equiParent(label).isInstanceOf[DebugLabel] =>
         (equiParent(label), label)
     } ++ debugHeaps.collect {
       case (label, record) if record.cause == InhalePre =>
-        (label, Verifier.PRE_STATE_LABEL)
+        (label, NamedLabel(Verifier.PRE_STATE_LABEL))
     }
 
     // if a key heap is dominated by a label, use that, otherwise use the equiparent
@@ -1530,11 +1531,11 @@ object ExportUtils {
     // TODO: I think this should always be empty for regular asserts?
     val tempIntermediates = tempHeaps match {
       case Some((_, _, _, heaps)) => heaps.map(kv => (kv._1, kv._1))
-      case None => Map.empty[String, String]
+      case None => Map.empty[HeapLabel, HeapLabel]
     }
 
     val result = tempIntermediates ++ keyHeapMap ++ intermediateHeapMap
-    result
+    result.map(kv => (kv._1.label, kv._2))
   }
 
   def filteredHeaps(debugHeaps: DebugOldHeaps, tempHeaps: Option[TemporaryRecord]): Map[String, String] =

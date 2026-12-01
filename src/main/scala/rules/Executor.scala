@@ -7,7 +7,6 @@
 package viper.silicon.rules
 
 import viper.silver.ast.NoPosition
-import viper.silver.ast.AnnotationInfo
 import viper.silver.cfg.silver.SilverCfg
 import viper.silver.cfg.silver.SilverCfg.{SilverBlock, SilverEdge}
 import viper.silver.cfg.{ConditionalEdge, StatementBlock}
@@ -18,7 +17,7 @@ import viper.silver.verifier.reasons._
 import viper.silver.verifier.{CounterexampleTransformer, NullPartialVerificationError, PartialVerificationError}
 import viper.silver.{ast, cfg}
 import viper.silicon.Config.JoinMode
-import viper.silicon.debugger.{DebugExp, DebugExporter, DebugGroup, DebugInvariant, FreshVarDefinition, ProofObligation}
+import viper.silicon.debugger._
 import viper.silicon.decider.RecordedPathConditions
 import viper.silicon.dependencyAnalysis.AnalysisInfos
 import viper.silicon.interfaces._
@@ -28,7 +27,6 @@ import viper.silicon.state.chunks._
 import viper.silicon.state.terms._
 import viper.silicon.utils.ast.{extractPTypeFromExp, simplifyVariableName}
 import viper.silicon.supporters.AnnotationSupporter.isabelleAnnotation
-import viper.silicon.utils.ast.{BigAnd, extractPTypeFromExp, simplifyVariableName}
 import viper.silicon.utils.{freshSnap, toSf}
 import viper.silicon.verifier.Verifier
 
@@ -585,14 +583,14 @@ object executor extends ExecutionRules {
         if (proveExternally) {
           /* Consume but don't  */
           val r = executionFlowController.locally(s0.copy(inExternalProverMode = true), v)((s1, v1) =>
-            consume(s1, a, false, pve, v1)((s2, _, v2) => {
-              val finalExp = ast.DebugLabelledOld(a, oldLabel)(a.pos, a.info, a.errT)
+            consume(s1, a, false, pve, v1, analysisInfos1)((s2, _, v2) => {
+              val finalExp = ast.DebugLabelledOld(a, oldLabel.label)(a.pos, a.info, a.errT)
               val de = DebugExp(True, Some(a), Some(finalExp), isInternal = false)
               val obl = ProofObligation(s2, v2, False, de, AssertionInIsabelle(assert))
               DebugExporter.exportIsabelle(obl)
               Success()
             }))
-          r combine exec2(state, ast.Inhale(a)(assert.pos, assert.info, assert.errT), v)(Q)
+          r combine exec2(state, ast.Inhale(a)(assert.pos, assert.info, assert.errT), v, analysisInfos1)(Q)
         } else {
           consume(s0, a, false, pve, v, analysisInfos1)((s1, _, v1) => {
             val s1a = if (s.exhaleExt) s1.copy(h = s1.reserveHeaps.head)

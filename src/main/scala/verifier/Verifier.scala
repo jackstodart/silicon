@@ -15,7 +15,6 @@ import viper.silicon.decider.{Decider, PathConditionStack}
 import viper.silicon.logger.MemberSymbExLogger
 import viper.silicon.reporting.StateFormatter
 import viper.silicon.rules.{HeapSupportRules, StateConsolidationRules, magicWandSupporter}
-import viper.silicon.state.State.HeapLabel
 import viper.silicon.state._
 import viper.silicon.state.terms.{AxiomRewriter, Term, TriggerGenerator}
 import viper.silicon.state.chunks.ChunkFactory

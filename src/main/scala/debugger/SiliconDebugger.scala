@@ -12,6 +12,7 @@ import scala.io.StdIn.readLine
 import viper.silver.ast
 import viper.silver.ast._
 import viper.silver.ast.utility.Simplifier
+import viper.silver.frontend.FrontendStateCache
 import viper.silver.parser._
 import viper.silver.reporter.{NoopReporter, Reporter}
 import viper.silver.utility.Common.OptionOps

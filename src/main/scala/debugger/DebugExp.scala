@@ -261,6 +261,19 @@ class FreshVarDefinition(val id: Int,
   }
 }
 
+object FreshVarDefinition {
+  def apply(term: Term, targetName: String, targetType: ast.Type,
+            freshVarTerm: Var, freshVar: ast.LocalVarWithVersion, rhs: Exp, rhsNew: Exp): FreshVarDefinition = {
+    val rhsSimplified = Simplifier.simplify(rhs, assumeWelldefinedness = true)
+    val rhsNewSimplified = Simplifier.simplify(rhsNew, assumeWelldefinedness = true)
+    new FreshVarDefinition(DebugCounter.next(), term, targetName, targetType, freshVarTerm, freshVar, rhsSimplified, rhsNewSimplified)
+  }
+
+  def awaitTerm(targetName: String, targetType: ast.Type,
+                freshVarTerm: Var, freshVar: ast.LocalVarWithVersion, rhs: Exp, rhsNew: Exp): Term => FreshVarDefinition =
+    term => FreshVarDefinition(term, targetName, targetType, freshVarTerm, freshVar, rhs, rhsNew)
+}
+
 
 /* -------------------------------------------------------------------------------------------- *
  * Groups                                                                                       *
