@@ -2,23 +2,26 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 //
-// Copyright (c) 2011-2019 ETH Zurich.
+// Copyright (c) 2011-2026 ETH Zurich.
 
 package viper.silicon.verifier
 
+import viper.silver.ast
+import viper.silver.reporter.Reporter
+import viper.silver.utility.Common.OptionOps
+
 import com.typesafe.scalalogging.Logger
-import viper.silicon.{Config, Map}
 import viper.silicon.decider.{Decider, PathConditionStack}
 import viper.silicon.logger.MemberSymbExLogger
 import viper.silicon.reporting.StateFormatter
-import viper.silicon.state.terms.{AxiomRewriter, Term, TriggerGenerator}
 import viper.silicon.rules.{HeapSupportRules, StateConsolidationRules, magicWandSupporter}
 import viper.silicon.state.State.HeapLabel
 import viper.silicon.state._
+import viper.silicon.state.terms.{AxiomRewriter, Term, TriggerGenerator}
+import viper.silicon.state.chunks.ChunkFactory
 import viper.silicon.supporters.{QuantifierSupporter, SnapshotSupporter}
 import viper.silicon.utils.Counter
-import viper.silver.ast
-import viper.silver.reporter.Reporter
+import viper.silicon.{Config, Map}
 
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -35,6 +38,7 @@ trait Verifier {
   def symbolConverter: SymbolConverter
   def stateFormatter: StateFormatter
   def identifierFactory: IdentifierFactory
+  def chunkFactory: ChunkFactory
   def triggerGenerator: TriggerGenerator
   def axiomRewriter: AxiomRewriter
   def quantifierSupporter: QuantifierSupporter
@@ -92,7 +96,7 @@ class DebugHeapRecorder {
       case Some(label) => Left(label)
       case None =>
         val counter = debugHeapCounter.getAndIncrement()
-        Right(s"debug@$counter")
+        Right(DebugLabel(counter))
     }
   }
 
@@ -106,7 +110,7 @@ class DebugHeapRecorder {
       case column: ast.HasLineColumn => s"l:${column.line}.${column.column}"
       case _ => s"l:unknown"
     }
-    val heapLabel = getDebugHeapLabel(s, v, h).getOrElse("unrecordedHeap")
+    val heapLabel = getDebugHeapLabel(s, v, h).getOrElse(MissingLabel).label
     s"$heapLabel#$posString"
   }
 
@@ -121,7 +125,7 @@ class DebugHeapRecorder {
 
     val equalKeyHeaps = s.debugOldHeaps.collect {
       case (label, record) if heap.equalChunks(record.heap) => label }
-    val (debugs, labelled) = equalKeyHeaps.partition(_.contains("debug"))
+    val (debugs, labelled) = equalKeyHeaps.partition(_.isInstanceOf[DebugLabel])
 
     if (labelled.nonEmpty) labelled.lastOption
     else if (debugs.nonEmpty) debugs.lastOption

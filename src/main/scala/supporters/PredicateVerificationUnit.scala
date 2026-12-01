@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 //
-// Copyright (c) 2011-2019 ETH Zurich.
+// Copyright (c) 2011-2026 ETH Zurich.
 
 package viper.silicon.supporters
 
@@ -110,12 +110,11 @@ trait DefaultPredicateVerificationUnitProvider extends VerifierComponent { v: Ve
                          h = v.heapSupporter.getEmptyHeap(sInit.program, v),
                          oldHeaps = OldHeaps(),
                          functionRecorder = funcRecorder)
-      val s0 = if (debugOn) v.startKeyHeap(s, "nil", InhalePre) else s
+      val s0 = if (debugOn) v.startKeyHeap(s, DummyLabel, InhalePre) else s
 
       val err = PredicateNotWellformed(predicate)
 
       var branchResults: Seq[(Seq[Term], Seq[(ast.Exp, Option[ast.Exp])], Heap, InsertionOrderedSet[Term])] = Seq()
-
 
       val result = predicate.body match {
         case None =>
@@ -124,7 +123,7 @@ trait DefaultPredicateVerificationUnitProvider extends VerifierComponent { v: Ve
           /*    locallyXXX {
                 magicWandSupporter.checkWandsAreSelfFraming(σ.γ, σ.h, predicate, c)}
           &&*/  executionFlowController.locally(s0, v)((s1, _) => {
-                  produce(s1, toSf(snap), body, err, v)((s2, v2) => {
+                  produce(s1, toSf(snap), body, err, v, v.decider.defaultAnalysisInfos)((s2, v2) => {
                     val branchConds = v2.decider.pcs.branchConditions.reverse
                     val branchCondExps = v2.decider.pcs.branchConditionExps.reverse
                     assert(branchConds.length == branchCondExps.length)

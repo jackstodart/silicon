@@ -2,15 +2,22 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 //
-// Copyright (c) 2011-2019 ETH Zurich.
+// Copyright (c) 2011-2026 ETH Zurich.
 
 package viper.silicon.decider
 
-import com.typesafe.scalalogging.Logger
-import viper.silicon.debugger.{DebugExp, DebugGroup, DebugGroupNode, DebugNode}
+import viper.silver.ast
+import viper.silver.ast.{Exp, LocalVarWithVersion, NoPosition}
+import viper.silver.components.StatefulComponent
+import viper.silver.parser.{PKw, PPrimitiv, PReserved, PType}
+import viper.silver.reporter.{ConfigurationConfirmation, InternalWarningMessage}
+import viper.silver.utility.Common.OptionOps
+import viper.silver.verifier.{DependencyNotFoundError, Model}
+
 import viper.silicon._
 import viper.silicon.common.collections.immutable.InsertionOrderedSet
-import viper.silicon.debugger.debugger.{AnyDebugNode, PreDebugAssumption, PreDebugGroup}
+import viper.silicon.debugger._
+import viper.silicon.dependencyAnalysis._
 import viper.silicon.interfaces._
 import viper.silicon.interfaces.decider._
 import viper.silicon.logger.records.data.{DeciderAssertRecord, DeciderAssumeRecord, ProverAssertRecord}
@@ -18,16 +25,11 @@ import viper.silicon.state._
 import viper.silicon.state.terms._
 import viper.silicon.utils.ast.{extractPTypeFromExp, simplifyVariableName}
 import viper.silicon.verifier.{Verifier, VerifierComponent}
-import viper.silver.ast
-import viper.silver.ast.{Exp, LocalVarWithVersion, NoPosition}
-import viper.silver.components.StatefulComponent
-import viper.silver.parser.{PKw, PPrimitiv, PReserved, PType}
-import viper.silver.reporter.{ConfigurationConfirmation, InternalWarningMessage}
-import viper.silver.verifier.{DependencyNotFoundError, Model}
 
+import com.typesafe.scalalogging.Logger
 import scala.collection.immutable.HashSet
-import scala.reflect.{ClassTag, classTag}
 import scala.collection.mutable
+import scala.reflect.{ClassTag, classTag}
 
 /*
  * Interfaces
@@ -50,43 +52,61 @@ trait Decider {
   def pushScope(): Unit
   def popScope(): Unit
 
-  def checkSmoke(isAssert: Boolean = false): Boolean
+  def checkSmoke(analysisInfos: AnalysisInfos, isAssert: Boolean = false): Boolean
 
-  def setCurrentBranchCondition(t: Term, te: (ast.Exp, Option[ast.Exp])): Unit
+  def setCurrentBranchCondition(t: Term, te: (ast.Exp, Option[ast.Exp]), analysisInfos: AnalysisInfos): Unit
   def setPathConditionMark(): Mark
 
-  // TODO: (Jack) I think these can be deleted and replaced with constructing debug groups.
   def startDebugSubExp(): Unit
   def finishDebugSubExp(description : String): Unit
 
-  // Assume a single term
-  def assume(t: Term, debugExp: Option[PreDebugAssumption],
+  /** The interface for reporting to the analysis of this run, which does nothing if there is none. */
+  def analysisHooks: AnalysisHooks
+
+  // Assume a single term with its debugAssumption
+  def assume(t: Term, debugAssumption: Option[PreDebugAssumption],
+             analysisInfos: AnalysisInfos,
              enforceAssumption: Boolean = false): Unit
-  // Creates generic assumptions under the group
+  // Assumes terms, and puts them into the debug group as generic assumptions
   def assume(terms: Iterable[Term],
              group: Option[PreDebugGroup],
              isInternal: Boolean,
-             enforceAssumption: Boolean): Unit
-  // Expects terms and exps to related at each index
-  def assume(terms: Iterable[Term],
-             exps: Option[Iterable[ast.Exp]],
-             debugGroup: Option[PreDebugGroup]): Unit
-  // Separately assumes terms and adds the debugGroup
-  // (we cannot easily connect each term to a leaf in the debugGroup)
+             enforceAssumption: Boolean,
+             analysisInfos: AnalysisInfos): Unit
+  // Assumes each term; in debug mode, create a generic assumption from the Exp and add it to the group
+  def assume(termsAndExps: Iterable[(Term, Option[ast.Exp])],
+             debugGroup: Option[PreDebugGroup],
+             analysisInfos: AnalysisInfos): Unit
+  // Separately assumes terms and adds the debugGroup, when we can't easily
+  // align each term to a leaf in the debugGroup
   def assume(terms: Iterable[Term],
              debugGroup: Option[DebugGroupNode[_]],
-             enforceAssumption: Boolean): Unit
+             enforceAssumption: Boolean,
+             analysisInfos: AnalysisInfos): Unit
 
-  def assumeDefinition(t: Term, debugExp: Option[PreDebugAssumption]): Unit
-  def assumeDefinition(terms: Iterable[Term], debugExp: Option[PreDebugGroup]): Unit
+  def assumeDefinition(t: Term, debugExp: Option[PreDebugAssumption], analysisInfos: AnalysisInfos): Unit
+  def assumeDefinition(terms: Iterable[Term], debugExp: Option[PreDebugGroup], analysisInfos: AnalysisInfos): Unit
 
-  def check(t: Term, timeout: Int): Boolean
+  def check(t: Term, timeout: Int, analysisInfos: AnalysisInfos): Boolean
+
+  /** Like `check`, but also returns the id of the dependency analysis node of a successful check, if there is one. */
+  def checkWithNodeId(t: Term, timeout: Int, analysisInfos: AnalysisInfos): (Boolean, Option[Int])
+
+  /**
+   * Whether dependencies are recorded for the member currently being verified. Always false if the analysis is not
+   * enabled overall (Config#isDependencyAnalysisEnabled).
+   */
+  def isDependencyAnalysisEnabledForMember: Boolean
+
+  def isPathMarkedInfeasible: Boolean
+  def handleInfeasiblePath(hasAssertions: Boolean, hasAssumptions: Boolean, analysisInfos: AnalysisInfos): Unit
 
   /* TODO: Consider changing assert such that
    *         1. It passes State and Operations to the continuation
    *         2. The implementation reacts to a failing assertion by e.g. a state consolidation
    */
-  def assert(t: Term, timeout: Option[Int] = None)(Q:  Boolean => VerificationResult): VerificationResult
+  def assert(t: Term, analysisInfos: AnalysisInfos)(Q: Boolean => VerificationResult): VerificationResult
+  def assert(t: Term, analysisInfos: AnalysisInfos, timeout: Option[Int])(Q: Boolean => VerificationResult): VerificationResult
 
   def fresh(id: String, sort: Sort, ptype: Option[PType]): Var
   def fresh(id: String, argSorts: Seq[Sort], resultSort: Sort): Function
@@ -116,6 +136,11 @@ trait Decider {
   def setPcs(other: PathConditionStack): Unit
 
   def statistics(): Map[String, String]
+
+  def handleFailedAssertion(failedAssertion: Term, debugAssumption: Option[PreDebugAssumption],
+                            analysisInfos: AnalysisInfos, assumeFailedAssertion: Boolean): Unit
+
+  def defaultAnalysisInfos: AnalysisInfos
 }
 
 /*
@@ -133,9 +158,27 @@ trait DefaultDeciderProvider extends VerifierComponent { this: Verifier =>
      */
   def identifierFactory: IdentifierFactory
 
-  object decider extends Decider with StatefulComponent {
-    private var _prover: Prover = _
-    private var pathConditions: PathConditionStack = _
+  def decider: AbstractDecider = DefaultDecider
+
+  object DefaultDecider extends AbstractDecider {
+    type P = Prover
+
+    override protected def getProver(prover: String): Prover = prover match {
+      case Z3ProverStdIO.name => new Z3ProverStdIO(uniqueId, termConverter, identifierFactory, reporter)
+      case Cvc5ProverStdIO.name => new Cvc5ProverStdIO(uniqueId, termConverter, identifierFactory, reporter)
+      case Z3ProverAPI.name => new Z3ProverAPI(uniqueId, new TermToZ3APIConverter(), identifierFactory, reporter, triggerGenerator)
+      case prover =>
+        val msg1 = s"Unknown prover '$prover' provided. Defaulting to ${Z3ProverStdIO.name}."
+        logger warn msg1
+        getProver(Z3ProverStdIO.name)
+    }
+  }
+
+  trait AbstractDecider extends Decider with StatefulComponent {
+    type P <: Prover
+
+    protected var _prover: P = _
+    protected var pathConditions: PathConditionStack = _
 
     private var _declaredFreshFunctions: Set[FunctionDecl] = _ /* [BRANCH-PARALLELISATION] */
     private var _declaredFreshMacros: Vector[MacroDecl] = _
@@ -144,15 +187,20 @@ trait DefaultDeciderProvider extends VerifierComponent { this: Verifier =>
     private var _proverOptions: Map[String, String] = Map.empty
     private var _proverResetOptions: Map[String, String] = Map.empty
     private val _debuggerAssumedTerms: mutable.Set[Term] = mutable.Set.empty
-    
+
     def functionDecls: Set[FunctionDecl] = _declaredFreshFunctions
     def macroDecls: Vector[MacroDecl] = _declaredFreshMacros
 
-    def prover: Prover = _prover
+    def prover: P = _prover
 
     def pcs: PathConditionStack = pathConditions
 
     var debugVariableTypes : Map[String, PType] = Map.empty
+
+    override def defaultAnalysisInfos: AnalysisInfos = NoopAnalysisInfos
+
+    def analysisHooks: AnalysisHooks = NoAnalysisHooks
+    def isDependencyAnalysisEnabledForMember: Boolean = false
 
     def setPcs(other: PathConditionStack) = {
       /* [BRANCH-PARALLELISATION] */
@@ -168,15 +216,7 @@ trait DefaultDeciderProvider extends VerifierComponent { this: Verifier =>
       })
     }
 
-    private def getProver(prover: String): Prover = prover match {
-      case Z3ProverStdIO.name => new Z3ProverStdIO(uniqueId, termConverter, identifierFactory, reporter)
-      case Cvc5ProverStdIO.name => new Cvc5ProverStdIO(uniqueId, termConverter, identifierFactory, reporter)
-      case Z3ProverAPI.name => new Z3ProverAPI(uniqueId, new TermToZ3APIConverter(), identifierFactory, reporter, triggerGenerator)
-      case prover =>
-        val msg1 = s"Unknown prover '$prover' provided. Defaulting to ${Z3ProverStdIO.name}."
-        logger warn msg1
-        getProver(Z3ProverStdIO.name)
-    }
+    protected def getProver(prover: String): P
 
     def createProver(proverName: String, userArgsString: Option[String]): Option[DependencyNotFoundError] = {
       _prover = getProver(proverName)
@@ -264,13 +304,23 @@ trait DefaultDeciderProvider extends VerifierComponent { this: Verifier =>
       //symbExLog.closeScope(sepIdentifier)
     }
 
-    def setCurrentBranchCondition(t: Term, te: (ast.Exp, Option[ast.Exp])): Unit = {
-      pathConditions.setCurrentBranchCondition(t, te)
-      val dAssm = Option.when(te._2.isDefined)(
-        DebugExp.awaitTerm("Branch condition", te._1, te._2.get, isInternal = false)
-      )
-      assume(t, dAssm)
-    }
+    def isPathMarkedInfeasible: Boolean = Verifier.config.analyzeInfeasiblePaths && pcs.isPathMarkedInfeasible
+
+    /**
+     * Called by [[viper.silicon.rules.InfeasiblePath.canPathBeSkipped]] when a rule skips its usual work because the
+     * current path is known to be infeasible, in order to record what the rule would have contributed to the analysis.
+     * Does nothing here since infeasible paths are only handled if the dependency analysis is enabled; see
+     * DependencyAnalysisAwareDecider.
+     */
+    def handleInfeasiblePath(hasAssertions: Boolean, hasAssumptions: Boolean, analysisInfos: AnalysisInfos): Unit = {}
+
+    def setCurrentBranchCondition(t: Term, te: (ast.Exp, Option[ast.Exp]), analysisInfos: AnalysisInfos): Unit =
+      if (!isPathMarkedInfeasible) {
+        pathConditions.setCurrentBranchCondition(t, te)
+        val debugBC = Option.when(te._2.isDefined)(
+          DebugExp.awaitTerm("Branch condition", te._1, te._2.get, isInternal = false))
+        assume(t, debugBC, analysisInfos)
+      }
 
     def setPathConditionMark(): Mark = pathConditions.mark()
 
@@ -285,13 +335,81 @@ trait DefaultDeciderProvider extends VerifierComponent { this: Verifier =>
     def addDebugNode(debugNode: AnyDebugNode): Unit =
       pathConditions.addDebugNode(debugNode)
 
+    // Assume a single term with its debugAssumption
+    def assume(term: Term, debugAssumption: Option[PreDebugAssumption],
+               analysisInfos: AnalysisInfos,
+               enforceAssumption: Boolean = false): Unit = {
+      assumeSingle(term, debugAssumption, isDefinition = false, enforceAssumption = enforceAssumption, analysisInfos)
+    }
+
+    // Assumes terms, and puts them into the debug group as generic assumptions
+    def assume(terms: Iterable[Term],
+               debugGroup: Option[PreDebugGroup],
+               isInternal: Boolean,
+               enforceAssumption: Boolean,
+               analysisInfos: AnalysisInfos): Unit = {
+      assumeGroup(terms, debugGroup, isInternal, isDefinition = false, enforceAssumption, analysisInfos)
+    }
+
+    // Assumes each term; in debug mode, create a generic assumption from the Exp and add it to the group
+    def assume(termsAndExps: Iterable[(Term, Option[Exp])],
+               debugGroup: Option[PreDebugGroup],
+               analysisInfos: AnalysisInfos): Unit = {
+      val filteredTermExps = termsAndExps.filterNot(te => isKnownToBeTrue(te._1))
+      if (filteredTermExps.nonEmpty) {
+        val filteredTerms = InsertionOrderedSet(filteredTermExps.map(_._1))
+        assumeWithoutSmokeChecks(filteredTerms, isDefinition = false, analysisInfos)
+        if (debugMode) {
+          val children = filteredTermExps.map[AnyDebugNode] { case (t, e) => DebugExp(t, e, e, isInternal = e.isEmpty) }
+          val group = debugGroup.mapOrElse(g => g(InsertionOrderedSet(children)), DebugGroup("Unknown Group", children))
+          addDebugNode(group.withTerms(filteredTerms))
+        }
+      }
+    }
+
+    // Separately assumes terms and adds the debugGroup, when we can't easily
+    // align each term to a leaf in the debugGroup
+    def assume(terms: Iterable[Term],
+               debugGroup: Option[DebugGroupNode[_]],
+               enforceAssumption: Boolean,
+               analysisInfos: AnalysisInfos): Unit = {
+      val filteredTerms = InsertionOrderedSet(if (enforceAssumption) terms else terms.filterNot(isKnownToBeTrue))
+      if (filteredTerms.nonEmpty) {
+        assumeWithoutSmokeChecks(filteredTerms, isDefinition = false, analysisInfos)
+        // Record the terms actually assumed, which can differ from those of the group's children, even if
+        // no child describes them: the debugger replays assumptions from the recorded nodes.
+        if (debugMode) {
+          val group = debugGroup.getOrElse(
+            DebugGroup("Unknown Group", filteredTerms.map[AnyDebugNode](DebugExp(_, None, None, isInternal = true))))
+          addDebugNode(group.withTerms(filteredTerms))
+        }
+      }
+    }
+
+    def assumeDefinition(term: Term,
+                         debugExp: Option[PreDebugAssumption],
+                         analysisInfos: AnalysisInfos): Unit = {
+      assumeSingle(term, debugExp, isDefinition = true, enforceAssumption = false, analysisInfos)
+    }
+
+    // Note, definitions are always assumed to be internal
+    def assumeDefinition(terms: Iterable[Term],
+                         debugGroup: Option[PreDebugGroup],
+                         analysisInfos: AnalysisInfos): Unit = {
+      assumeGroup(terms, debugGroup, isInternal = true, isDefinition = true, enforceAssumption = false, analysisInfos)
+    }
+
     private def assumeSingle(term: Term,
                              debugExp: Option[PreDebugAssumption],
                              isDefinition: Boolean,
-                             enforceAssumption: Boolean): Unit = {
+                             enforceAssumption: Boolean,
+                             analysisInfos: AnalysisInfos): Unit = {
       if (enforceAssumption || !isKnownToBeTrue(term)) {
-        assumeWithoutSmokeChecks(InsertionOrderedSet(term), isDefinition)
-        if (debugMode && debugExp.isDefined) addDebugNode(debugExp.get(term))
+        assumeWithoutSmokeChecks(InsertionOrderedSet(term), isDefinition, analysisInfos)
+        if (debugMode) {
+          val assumption = debugExp.getOrElse(DebugExp.awaitTerm("Unknown internal assumption", isInternal = true))
+          addDebugNode(assumption(term))
+        }
       }
     }
 
@@ -299,69 +417,21 @@ trait DefaultDeciderProvider extends VerifierComponent { this: Verifier =>
                             debugGroup: Option[PreDebugGroup],
                             isInternal: Boolean,
                             isDefinition: Boolean,
-                            enforceAssumption: Boolean): Unit = {
+                            enforceAssumption: Boolean,
+                            analysisInfos: AnalysisInfos): Unit = {
       val filteredTerms = InsertionOrderedSet(if (enforceAssumption) terms else terms.filterNot(isKnownToBeTrue))
       if (filteredTerms.nonEmpty) {
-        assumeWithoutSmokeChecks(filteredTerms, isDefinition)
-        if (debugMode && debugGroup.isDefined) {
+        assumeWithoutSmokeChecks(filteredTerms, isDefinition, analysisInfos)
+        if (debugMode) {
           val children = filteredTerms.map[AnyDebugNode](DebugExp(_, None, None, isInternal))
-          addDebugNode(debugGroup.get(children).withTerms(filteredTerms))
+          val group = debugGroup.mapOrElse(g => g(children), DebugGroup("Unknown Group", children))
+          addDebugNode(group.withTerms(filteredTerms))
         }
       }
-    }
-
-    def assume(term: Term, debugExp: Option[PreDebugAssumption], enforceAssumption: Boolean = false): Unit = {
-      assumeSingle(term, debugExp, isDefinition = false, enforceAssumption = enforceAssumption)
-    }
-
-    // Creates generic assumptions under the group
-    def assume(terms: Iterable[Term],
-               debugGroup: Option[PreDebugGroup],
-               isInternal: Boolean,
-               enforceAssumption: Boolean): Unit = {
-      assumeGroup(terms, debugGroup, isInternal, isDefinition = false, enforceAssumption)
-    }
-
-    def assume(terms: Iterable[Term],
-               exps: Option[Iterable[Exp]],
-               debugGroup: Option[PreDebugGroup]): Unit = {
-      if (debugMode) {
-        val filteredTermExps = terms.zip(exps.get).filterNot(te => isKnownToBeTrue(te._1))
-        if (filteredTermExps.nonEmpty) {
-          val filteredTerms = InsertionOrderedSet(filteredTermExps.map(_._1))
-          assumeWithoutSmokeChecks(filteredTerms)
-          val children = filteredTermExps.map(te => DebugExp(te._1, Some(te._2), None, isInternal = false))
-          addDebugNode(debugGroup.get(InsertionOrderedSet(children)).withTerms(filteredTerms))
-        }
-      }
-      else
-        assumeGroup(terms, None, isInternal = false, isDefinition = false, enforceAssumption = false)
-    }
-
-    // Separately assumes terms and adds the debugGroup
-    def assume(terms: Iterable[Term],
-               debugGroup: Option[DebugGroupNode[_]],
-               enforceAssumption: Boolean): Unit = {
-      val filteredTerms = InsertionOrderedSet(if (enforceAssumption) terms else terms.filterNot(isKnownToBeTrue))
-      if (filteredTerms.nonEmpty) {
-        assumeWithoutSmokeChecks(filteredTerms)
-        // Record the terms actually assumed, which can differ from those of the group's children
-        if (debugMode && debugGroup.get.children.nonEmpty)
-          addDebugNode(debugGroup.get.withTerms(filteredTerms))
-      }
-    }
-
-    def assumeDefinition(term: Term, debugExp: Option[PreDebugAssumption]): Unit = {
-      assumeSingle(term, debugExp, isDefinition = true, enforceAssumption = false)
-    }
-
-    // Note, definitions are always assumed to be internal
-    def assumeDefinition(terms: Iterable[Term], debugGroup: Option[PreDebugGroup]): Unit = {
-      assumeGroup(terms, debugGroup, isInternal = true, isDefinition = true, enforceAssumption = false)
     }
 
     // Used in the interactive debugger session
-    def debuggerAssume(terms: Iterable[Term], de: AnyDebugNode) = {
+    def debuggerAssume(terms: Iterable[Term], de: AnyDebugNode): Unit = {
       terms.foreach(t => {
         if (!_debuggerAssumedTerms.contains(t)) {
           _debuggerAssumedTerms += t
@@ -371,38 +441,69 @@ trait DefaultDeciderProvider extends VerifierComponent { this: Verifier =>
       })
     }
 
-    private def assumeWithoutSmokeChecks(terms: InsertionOrderedSet[Term], isDefinition: Boolean = false) = {
-      val assumeRecord = new DeciderAssumeRecord(terms)
-      val sepIdentifier = symbExLog.openScope(assumeRecord)
+    protected def assumeWithoutSmokeChecks(terms: InsertionOrderedSet[Term],
+                                           isDefinition: Boolean = false,
+                                           analysisInfos: AnalysisInfos): Unit =
+      assumeWithoutSmokeChecksInternal(terms, isDefinition, _ => None)(t => prover.assume(t))
 
-      /* Add terms to Silicon-managed path conditions */
-      if (isDefinition) {
-        terms foreach pathConditions.addDefinition
-      } else {
-        terms foreach pathConditions.add
+    protected def assumeWithoutSmokeChecksInternal(terms: InsertionOrderedSet[Term], isDefinition: Boolean, nodeIds: Term => Option[Int])(proverAssume: Term => Unit): Unit =
+      if (!isPathMarkedInfeasible) {
+        val assumeRecord = new DeciderAssumeRecord(terms)
+        val sepIdentifier = symbExLog.openScope(assumeRecord)
+
+        /* Add terms to Silicon-managed path conditions */
+        if (isDefinition) {
+          terms foreach (t => pathConditions.addDefinition(t, nodeIds(t)))
+        } else {
+          terms foreach (t => pathConditions.add(t, nodeIds(t)))
+        }
+
+        /* Add terms to the prover's assumptions */
+        terms foreach proverAssume
+
+        symbExLog.closeScope(sepIdentifier)
       }
-
-      /* Add terms to the prover's assumptions */
-      terms foreach prover.assume
-
-      symbExLog.closeScope(sepIdentifier)
-      None
-    }
 
     /* Asserting facts */
 
-    def checkSmoke(isAssert: Boolean = false): Boolean = {
-      val timeout = if (isAssert) Verifier.config.assertTimeout.toOption else Verifier.config.checkTimeout.toOption
-      prover.check(timeout) == Unsat
+    def checkSmoke(analysisInfos: AnalysisInfos, isAssert: Boolean=false): Boolean = {
+      checkSmokeInternal(isAssert)
     }
 
-    def check(t: Term, timeout: Int): Boolean = deciderAssert(t, Some(timeout))
+    protected def checkSmokeInternal(isAssert: Boolean): Boolean = {
+      val timeout = if (isAssert) Verifier.config.assertTimeout.toOption else Verifier.config.checkTimeout.toOption
+      val result = prover.check(timeout) == Unsat
+      if(result) pcs.markPathInfeasible(true)
+      result
+    }
 
-    def assert(t: Term, timeout: Option[Int] = Verifier.config.assertTimeout.toOption)
-              (Q: Boolean => VerificationResult)
-              : VerificationResult = {
+    override def handleFailedAssertion(failedAssertion: Term,
+                                       debugAssumption: Option[PreDebugAssumption],
+                                       analysisInfos: AnalysisInfos,
+                                       assumeFailedAssertion: Boolean): Unit = {
+      if (assumeFailedAssertion) {
+        assume(failedAssertion, debugAssumption, failedAssertionInfos(analysisInfos))
+        failedAssertion match {
+          case False => checkSmoke(analysisInfos)
+          case _ =>
+        }
+      }
+    }
 
-      val success = deciderAssert(t, timeout)
+    /* The infos to use when a failed assertion is subsequently assumed. */
+    protected def failedAssertionInfos(analysisInfos: AnalysisInfos): AnalysisInfos = analysisInfos
+
+    def check(t: Term, timeout: Int, analysisInfos: AnalysisInfos): Boolean =
+      checkWithNodeId(t, timeout, analysisInfos)._1
+
+    def checkWithNodeId(t: Term, timeout: Int, analysisInfos: AnalysisInfos): (Boolean, Option[Int]) =
+      deciderAssert(t, analysisInfos, Some(timeout), isCheck=true)
+
+    def assert(t: Term, analysisInfos: AnalysisInfos)(Q:  Boolean => VerificationResult): VerificationResult =
+        assert(t, analysisInfos,  timeout=Verifier.config.assertTimeout.toOption)(Q)
+
+    def assert(t: Term, analysisInfos: AnalysisInfos, timeout: Option[Int])(Q:  Boolean => VerificationResult): VerificationResult = {
+      val (success, _) = deciderAssert(t, analysisInfos, timeout)
 
       // If the SMT query was not successful, store it (possibly "overwriting"
       // any previously saved query), otherwise discard any query we had saved
@@ -416,35 +517,33 @@ trait DefaultDeciderProvider extends VerifierComponent { this: Verifier =>
       Q(success)
     }
 
-    private def deciderAssert(t: Term, timeout: Option[Int]) = {
+    private def deciderAssert(t: Term, analysisInfos: AnalysisInfos, timeout: Option[Int], isCheck: Boolean=false): (Boolean, Option[Int]) = {
       val assertRecord = new DeciderAssertRecord(t, timeout)
       val sepIdentifier = symbExLog.openScope(assertRecord)
 
-      val asserted = isKnownToBeTrue(t)
-      val result = asserted || proverAssert(t, timeout)
+      val result = if (isKnownToBeTrue(t)) (true, None) else deciderAssertInternal(t, timeout, analysisInfos, isCheck)
 
       symbExLog.closeScope(sepIdentifier)
       result
     }
 
-    private def isKnownToBeTrue(t: Term) = t match {
+    protected def deciderAssertInternal(t: Term, timeout: Option[Int], analysisInfos: AnalysisInfos, isCheck: Boolean): (Boolean, Option[Int]) =
+      (proverAssert(t, timeout)(prover.assert(t, timeout)), None)
+
+    protected def isKnownToBeTrue(t: Term): Boolean = t match {
       case True => true
       // case eq: BuiltinEquals => eq.p0 == eq.p1 /* WARNING: Blocking trivial equalities might hinder axiom triggering. */
       case _ if pcs.assumptions contains t => true
-      /* Path conditions store only the top-level conjuncts of an assumption (see PathConditions.add),
-       * so a conjunction is known once all of its conjuncts are. */
-      case and: And =>
-        val assumptions = pcs.assumptions
-        and.topLevelConjuncts.forall(assumptions.contains)
       case q: Quantification if q.body == True => true
+      case and: And => and.ts.forall(isKnownToBeTrue)
       case _ => false
     }
 
-    private def proverAssert(t: Term, timeout: Option[Int]) = {
+    protected def proverAssert(t: Term, timeout: Option[Int])(invokeProver: => Boolean): Boolean = {
       val assertRecord = new ProverAssertRecord(t, timeout)
       val sepIdentifier = symbExLog.openScope(assertRecord)
 
-      val result = prover.assert(t, timeout)
+      val result = isPathMarkedInfeasible || invokeProver
 
       symbExLog.whenEnabled {
         assertRecord.statistics = Some(symbExLog.deltaStatistics(prover.statistics()))
@@ -577,7 +676,10 @@ trait DefaultDeciderProvider extends VerifierComponent { this: Verifier =>
 
     def statistics(): Map[String, String] = prover.statistics()
 
-    override def generateModel(): Unit = proverAssert(False, Verifier.config.assertTimeout.toOption)
+    override def generateModel(): Unit = {
+      val timeout = Verifier.config.assertTimeout.toOption
+      proverAssert(False, timeout)(prover.assert(False, timeout))
+    }
 
     override def getModel(): Model = prover.getModel()
 

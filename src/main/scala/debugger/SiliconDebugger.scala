@@ -1,37 +1,37 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2011-2026 ETH Zurich.
+
 package viper.silicon.debugger
+
+import java.nio.file.Paths
+import scala.io.StdIn.readLine
+
+import viper.silver.ast
+import viper.silver.ast._
+import viper.silver.ast.utility.Simplifier
+import viper.silver.parser._
+import viper.silver.reporter.{NoopReporter, Reporter}
+import viper.silver.utility.Common.OptionOps
+import viper.silver.verifier.errors.ContractNotWellformed
+import viper.silver.verifier.{ErrorReason, PartialVerificationError}
 
 import viper.silicon.common.collections.immutable.InsertionOrderedSet
 import viper.silicon.debugger.DebugGroupNode.termsOf
-import viper.silicon.debugger.debugger.AnyDebugNode
 import viper.silicon.decider.{Cvc5ProverStdIO, RecordedPathConditions, Z3ProverStdIO}
-import viper.silicon.interfaces.state.Chunk
+import viper.silicon.dependencyAnalysis.NoopAnalysisInfos
 import viper.silicon.interfaces.{Failure, SiliconDebuggingFailureContext, Success, VerificationResult}
 import viper.silicon.resources.{FieldID, PredicateID}
 import viper.silicon.rules.evaluator
 import viper.silicon.state.State.TemporaryRecord
 import viper.silicon.state._
+import viper.silicon.state.chunks._
 import viper.silicon.state.terms.{Term, True}
-import viper.silicon.utils.ast.{flattenOperator, simplifyVariableName}
+import viper.silicon.state.{Heap, IdentifierFactory, State}
+import viper.silicon.utils.ast.simplifyVariableName
 import viper.silicon.verifier.{MainVerifier, Verifier, WorkerVerifier}
-import viper.silver.ast
-import viper.silver.ast._
-import viper.silver.ast.utility.Simplifier
-import viper.silver.frontend.FrontendStateCache
-import viper.silver.parser._
-import viper.silver.reporter.{NoopReporter, Reporter}
-import viper.silver.verifier.errors.ContractNotWellformed
-import viper.silver.verifier.{ErrorReason, PartialVerificationError}
-
-import java.nio.file.Paths
-import scala.collection.mutable
-import scala.io.StdIn.readLine
-
-package object debugger {
-  type AnyDebugNode = DebugNode[_]
-  // These are constructors which are used in decider.assume, where terms are later attached to DebugAssumptions
-  type PreDebugAssumption = Term => DebugAssumption[_]
-  type PreDebugGroup = InsertionOrderedSet[DebugNode[_]] => DebugGroupNode[_]
-}
 
 case class ProofObligation(s: State,
                            v: Verifier,
@@ -50,7 +50,7 @@ case class ProofObligation(s: State,
 
   def removeAssumptions(ids: Seq[Int]): ProofObligation = {
     val newAssumptionsExp = assumptionsExp.filter(a => !ids.contains(a.id)).map[DebugNode[_]] {
-      case assumption: DebugAssumption[_] => assumption
+      case assumption: DebugAssumptionNode[_] => assumption
       case group: DebugGroupNode[_] => group.removeChildrenById(ids)
     }
     this.copy(assumptionsExp = newAssumptionsExp)
@@ -58,7 +58,7 @@ case class ProofObligation(s: State,
 
   def findAssumption(id: Int): Option[AnyDebugNode] =
     assumptionsExp.iterator.map[Option[AnyDebugNode]] {
-      case ass: DebugAssumption[_] => Option.when(ass.id == id)(ass)
+      case ass: DebugAssumptionNode[_] => Option.when(ass.id == id)(ass)
       case group: DebugGroupNode[_] => group.getNodeWithId(id)
     }.collectFirst { case Some(node) => node }
 
@@ -99,27 +99,24 @@ case class ProofObligation(s: State,
     else h.values.map(c => s"$tabs${chunkString(c)}\n").mkString("")
   }
 
-  private def debugHeapString(label: String, heapRecord: HeapRecord): String = {
+  private def debugHeapString(label: HeapLabel, heapRecord: HeapRecord): String = {
     val condString = if (heapRecord.branchConds.nonEmpty)
       "\tNew branch conditions: " + heapRecord.branchConds.map(bc => bc._1.toString).mkString(", ") + "\n"
     else ""
-    s"Heap $label:\n" +
-      s"\tParent: ${heapRecord.parentLabel}\n" +
+    s"Heap ${label.label}:\n" +
+      s"\tParent: ${heapRecord.parentLabel.label}\n" +
       s"\tCause: ${causeToString(heapRecord.cause)}\n" +
       condString +
       heapChunksString(heapRecord.heap) + "\n" +
       heapRecord.intermediateHeaps.map { case (l, r) => intermediateHeapString(l, r) + "\n" }.mkString("")
   }
 
-  private def intermediateHeapString(label: String, heapRecord: IntermediateHeapRecord): String = {
+  private def intermediateHeapString(label: HeapLabel, heapRecord: IntermediateHeapRecord): String = {
     val condString = if (heapRecord.newBranchConds.nonEmpty)
       "\t\tNew branch conditions: " + heapRecord.newBranchConds.map(bc => bc._1.toString).mkString(", ") + "\n"
     else ""
-    val causeString = heapRecord.intermediateCause match {
-      case Some(cause) => s"\t\tCause: ${causeToString(cause)}\n"
-      case None => ""
-    }
-    s"\tIntermediate heap $label:\n" +
+    val causeString = heapRecord.intermediateCause.mapOrElse(cause => s"\t\tCause: ${causeToString(cause)}\n", "")
+    s"\tIntermediate heap ${label.label}:\n" +
       causeString +
       condString +
       heapChunksString(heapRecord.heap, isIntermediateHeap = true)
@@ -130,7 +127,7 @@ case class ProofObligation(s: State,
       case None => ""
       case Some((label, cause, _, heaps)) =>
         s"Current intermediate heaps:\n" +
-          s"\tParent: $label\n" +
+          s"\tParent: ${label.label}\n" +
           s"\tCause: ${causeToString(cause)}\n\n" +
           heaps.map { case (l, r) => intermediateHeapString(l, r) + "\n" }.mkString("")
     }
@@ -140,7 +137,7 @@ case class ProofObligation(s: State,
     if (!printConfig.printOldHeaps)
       s"Heap:\n${heapChunksString(s.h)}\n"
     else {
-      val currLabel = v.getDebugHeapLabel(s).map(" (" + _ + ")").getOrElse("")
+      val currLabel = v.getDebugHeapLabel(s).mapOrElse(" (" + _.label + ")", "")
       s"Current Heap$currLabel:\n${heapChunksString(s.h)}\n" +
         s.debugOldHeaps.map { case (label, dh) => debugHeapString(label, dh) }.mkString("") +
         tempHeapString(s.temporaryHeapRecord)
@@ -471,11 +468,11 @@ class SiliconDebugger(verificationResults: List[VerificationResult],
       case Some(id) =>
         obl.findAssumption(id) match {
           case None => println("Assumption not found")
-          case Some(_: DebugAssumption[_]) => println("Assumption has no children")
+          case Some(_: DebugAssumptionNode[_]) => println("Assumption has no children")
           case Some(ass: DebugGroupNode[_]) =>
             val filteredChildren = if (obl.printConfig.isPrintInternalEnabled) ass.children else ass.children.filter(!_.isInternal)
             if (filteredChildren.nonEmpty) {
-              println(s"${filteredChildren.foldLeft[String]("")((s, de) => s + de.toString(obl.printConfig))}\n\n")
+              println(filteredChildren.foldLeft[String]("")((s, de) => s + de.toString(obl.printConfig) + "\n"))
             }
         }
       case None =>
@@ -541,7 +538,7 @@ class SiliconDebugger(verificationResults: List[VerificationResult],
       var resE: ast.Exp = null
       var resV: Verifier = null
       val pve: PartialVerificationError = PartialVerificationError(r => ContractNotWellformed(assertionE, r))
-      val verificationResult = evaluator.eval3(obl.s, assertionE, pve, obl.v)((_, t, newE, newV) => {
+      val verificationResult = evaluator.eval3(obl.s, assertionE, pve, obl.v, NoopAnalysisInfos)((_, t, newE, newV) => {
         resT = t
         resE = newE.get
         resV = newV
@@ -609,7 +606,7 @@ class SiliconDebugger(verificationResults: List[VerificationResult],
     var evalPcs: RecordedPathConditions = null
     val pve: PartialVerificationError = PartialVerificationError(r => ContractNotWellformed(e, r))
     val beforeEval = v.decider.setPathConditionMark()
-    val verificationResult = evaluator.eval3(obl.s, e, pve, v)((newS, t, newE, newV) => {
+    val verificationResult = evaluator.eval3(obl.s, e, pve, v, v.decider.defaultAnalysisInfos)((newS, t, newE, newV) => {
       resS = newS
       resT = t
       resE = newE.get

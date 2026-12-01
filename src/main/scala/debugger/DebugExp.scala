@@ -2,21 +2,20 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 //
-// Copyright (c) 2011-2019 ETH Zurich.
+// Copyright (c) 2011-2026 ETH Zurich.
 
 package viper.silicon.debugger
 
-import viper.silicon.common.collections.immutable.InsertionOrderedSet
-import viper.silicon.debugger.debugger.AnyDebugNode
-import viper.silicon.decider.PathConditions
-import viper.silicon.state.terms.{Quantifier, Term, Trigger, Var}
-import viper.silver.ast
-import viper.silver.ast.{Exp, Position}
-import viper.silver.ast.utility.Simplifier
-
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable
+import viper.silver.ast
+import viper.silver.ast.utility.Simplifier
+import viper.silver.ast.{Exp, Position}
 
+import viper.silicon.common.collections.immutable.InsertionOrderedSet
+import viper.silicon.decider.PathConditions
+import viper.silicon.state.HeapLabel
+import viper.silicon.state.terms.{Quantifier, Term, Trigger, Var}
 
 object DebugCounter {
   private val idCounter: AtomicInteger = new AtomicInteger(0)
@@ -40,9 +39,6 @@ sealed trait DebugNode[Self <: DebugNode[Self]] {
 
   def getNodeWithId(soughtId: Int, visited: mutable.HashSet[AnyDebugNode]): Option[AnyDebugNode]
 
-  // Remove the node and any children containing 'term'.
-  def filterTerm(t: Term): Option[DebugNode[Self]]
-
   // toString is used by the debugger, includes indents, newlines and ids
   def toString(currDepth: Int, maxDepth: Int, config: DebugPrintConfiguration): String
   def toString(config: DebugPrintConfiguration): String =
@@ -52,21 +48,18 @@ sealed trait DebugNode[Self <: DebugNode[Self]] {
   }
 }
 
-/** DebugAssumptions need to be passed into 'decider.assume' before the final term is known.
-  * So all extensions should implement 'awaitTerm' to delay construction.
+/** A leaf node holding a single assumption. DebugAssumptions need to be passed into 'Decider.assume'
+  * before the final term is known, so all extensions should implement 'awaitTerm' to delay construction.
   */
-sealed trait DebugAssumption[Self <: DebugAssumption[Self]] extends DebugNode[Self] {
+sealed trait DebugAssumptionNode[Self <: DebugAssumptionNode[Self]] extends DebugNode[Self] {
   def term: Term
   def finalExp: Option[Exp] = None
   def originalExp: Option[Exp] = None
 
   lazy val isGlobal: Boolean = PathConditions.isGlobal(term)
 
-  override def getNodeWithId(soughtId: Int, visited: mutable.HashSet[AnyDebugNode]): Option[DebugAssumption[Self]] =
+  override def getNodeWithId(soughtId: Int, visited: mutable.HashSet[AnyDebugNode]): Option[DebugAssumptionNode[Self]] =
     Option.when(this.id == soughtId)(this)
-
-  override def filterTerm(t: Term): Option[DebugAssumption[Self]] =
-    Option.when(this.term.contains(t))(this)
 
   def toString(currDepth: Int, maxDepth: Int, config: DebugPrintConfiguration): String =
     ("\t" * currDepth) + s"\t[$id] ${display(config)}"
@@ -78,16 +71,17 @@ sealed trait DebugAssumption[Self <: DebugAssumption[Self]] extends DebugNode[Se
   def display(config: DebugPrintConfiguration): String
 }
 
-/** A category that groups the assumptions made underneath it, rather than standing alone. */
+/** A group of assumptions categorised together. */
 sealed trait DebugGroupNode[Self <: DebugGroupNode[Self]] extends DebugNode[Self] {
   def children: InsertionOrderedSet[AnyDebugNode]
 
-  /** The terms that were actually assumed for this group, which might not directly match the children.
-    * See Decider.assume and PathConditions. Use actualTerms for verification, but children for display.
+  /** The terms that were actually assumed for this group, which might not directly match children because
+    * 'Decider.assume' filters known terms. Use actualTerms for verification, but children for display.
     */
   def actualTerms: InsertionOrderedSet[Term]
 
-  lazy val isGlobal: Boolean = children.forall(_.isGlobal)
+  // Based on the terms actually assumed (which the debugger replays), not on the children
+  lazy val isGlobal: Boolean = actualTerms.forall(PathConditions.isGlobal)
 
   // Return a copy of the group with any children matching 'ids' removed.
   // The terms of removed children are removed from this group's terms. A removed child whose terms
@@ -95,7 +89,7 @@ sealed trait DebugGroupNode[Self <: DebugGroupNode[Self]] extends DebugNode[Self
   // from that term; see SiliconDebugger.removeAssumptions, which reports such children.
   def removeChildrenById(ids: Seq[Int]): DebugGroupNode[Self] = {
     val newChildren = children.flatMap[AnyDebugNode] {
-      case ass: DebugAssumption[_] => if (ids.contains(ass.id)) None else Some(ass)
+      case ass: DebugAssumptionNode[_] => if (ids.contains(ass.id)) None else Some(ass)
       case group: DebugGroupNode[_] => if (ids.contains(group.id)) None else Some(group.removeChildrenById(ids))
     }
     withRemainingChildren(newChildren)
@@ -157,7 +151,7 @@ object DebugGroupNode {
   def termsOf(nodes: Iterable[AnyDebugNode]): InsertionOrderedSet[Term] =
     InsertionOrderedSet(nodes.flatMap {
       case group: DebugGroupNode[_] => group.actualTerms
-      case assum: DebugAssumption[_] => Iterable(assum.term)
+      case assum: DebugAssumptionNode[_] => Iterable(assum.term)
     })
 
   def termsOf(node: AnyDebugNode): InsertionOrderedSet[Term] =
@@ -175,13 +169,17 @@ class DebugExp(val id: Int,
                override val isInternal: Boolean,
                val term: Term,
                override val originalExp: Option[Exp],
-               override val finalExp: Option[Exp]) extends DebugAssumption[DebugExp] {
+               override val finalExp: Option[Exp]) extends DebugAssumptionNode[DebugExp] {
+
   override def display(config: DebugPrintConfiguration): String = {
-    val descriptionStr = description.map(_ + ": ").getOrElse("")
-    val assumptionStr = if (config.printInternalTermRepresentation) term.toString
-      else if (finalExp.isDefined) finalExp.get.toString
-      else description.getOrElse("Internal assumption")
-    descriptionStr + assumptionStr
+    (description, config.printInternalTermRepresentation, finalExp) match {
+      case (Some(d), true,  _      ) => s"$d: $term"
+      case (Some(d), false, Some(e)) => s"$d: $e"
+      case (Some(d), false, None   ) => if (isInternal) s"$d (internal)" else d
+      case (None,    true , _      ) => term.toString
+      case (None,    false, Some(e)) => e.toString
+      case (None,    false, None   ) => if (isInternal) "Internal assumption" else "Assumption (no expression)"
+    }
   }
 }
 
@@ -198,7 +196,7 @@ object DebugExp {
   }
 
   def apply(term: Term, originalExp: Option[Exp], finalExp: Option[Exp], isInternal: Boolean): DebugExp =
-    new DebugExp(DebugCounter.next(), None, isInternal, term, originalExp, finalExp)
+    DebugExp(None, isInternal, term, originalExp, finalExp)
 
   def awaitTerm(description: String, isInternal: Boolean): Term => DebugExp =
     term => DebugExp(Some(description), isInternal, term, None, None)
@@ -217,7 +215,8 @@ class DebugPrecondition(val id: Int,
                         val term: Term,
                         val funExp: ast.FuncApp,
                         val finalArgs: Option[Seq[Exp]],
-                        val heapLabel: String) extends DebugAssumption[DebugPrecondition] {
+                        val heapLabel: HeapLabel) extends DebugAssumptionNode[DebugPrecondition] {
+
   override def description: Option[String] = Some(s"Precondition of ${funExp.funcname}(${funExp.args.mkString(", ")}) holds")
 
   override def isInternal: Boolean = true
@@ -231,10 +230,10 @@ class DebugPrecondition(val id: Int,
 }
 
 object DebugPrecondition {
-  def apply(term: Term, funExp: ast.FuncApp, finalArgs: Option[Seq[Exp]], heapLabel: String): DebugPrecondition =
+  def apply(term: Term, funExp: ast.FuncApp, finalArgs: Option[Seq[Exp]], heapLabel: HeapLabel): DebugPrecondition =
     new DebugPrecondition(DebugCounter.next(), term, funExp, finalArgs, heapLabel)
 
-  def awaitTerm(fun: ast.FuncApp, finalArgs: Option[Seq[Exp]], heapLabel: String): Term => DebugPrecondition =
+  def awaitTerm(fun: ast.FuncApp, finalArgs: Option[Seq[Exp]], heapLabel: HeapLabel): Term => DebugPrecondition =
     term => DebugPrecondition(term, fun, finalArgs, heapLabel)
 }
 
@@ -245,7 +244,8 @@ class FreshVarDefinition(val id: Int,
                          val freshVarTerm: Var, // The fresh variable, as a term.
                          val freshVar: ast.LocalVarWithVersion,
                          val rhs: Exp,
-                         val rhsNew: Exp) extends DebugAssumption[FreshVarDefinition] {
+                         val rhsNew: Exp) extends DebugAssumptionNode[FreshVarDefinition] {
+
   override def description: Option[String] = Some(s"Definition of fresh var")
 
   override def isInternal: Boolean = false
@@ -256,22 +256,9 @@ class FreshVarDefinition(val id: Int,
   override def finalExp: Option[Exp] = Some(ast.EqCmp(freshVar, rhsNew)())
 
   override def display(config: DebugPrintConfiguration): String = {
-    if (config.printInternalTermRepresentation) s"${description.get} ${freshVarTerm.id}: ${term.toString}"
-    else s"${description.get} ${freshVar.name}: $freshVar == $rhsNew"
+    if (config.printInternalTermRepresentation) s"${description.get}: ${term.toString}"
+    else s"${description.get}: $freshVar == $rhsNew"
   }
-}
-
-object FreshVarDefinition {
-  def apply(term: Term, targetName: String, targetType: ast.Type,
-            freshVarTerm: Var, freshVar: ast.LocalVarWithVersion, rhs: Exp, rhsNew: Exp): FreshVarDefinition = {
-    val rhsSimplified = Simplifier.simplify(rhs, assumeWelldefinedness = true)
-    val rhsNewSimplified = Simplifier.simplify(rhsNew, assumeWelldefinedness = true)
-    new FreshVarDefinition(DebugCounter.next(), term, targetName, targetType, freshVarTerm, freshVar, rhsSimplified, rhsNewSimplified)
-  }
-
-  def awaitTerm(targetName: String, targetType: ast.Type,
-                freshVarTerm: Var, freshVar: ast.LocalVarWithVersion, rhs: Exp, rhsNew: Exp): Term => FreshVarDefinition =
-    term => FreshVarDefinition(term, targetName, targetType, freshVarTerm, freshVar, rhs, rhsNew)
 }
 
 
@@ -284,14 +271,10 @@ class DebugGroup(val id: Int,
                  val groupDescription: String,
                  val children: InsertionOrderedSet[AnyDebugNode],
                  val actualTerms: InsertionOrderedSet[Term]) extends DebugGroupNode[DebugGroup] {
+
   override def description: Option[String] = Some(groupDescription)
 
   override val isInternal: Boolean = children.forall(_.isInternal)
-
-  override def filterTerm(t: Term): Option[DebugNode[DebugGroup]] = {
-    val newChildren = children.flatMap(_.filterTerm(t))
-    Option.when(newChildren.nonEmpty)(withRemainingChildren(newChildren))
-  }
 
   override def withChildren(newChildren: InsertionOrderedSet[AnyDebugNode]): DebugGroup =
     new DebugGroup(id, groupDescription, newChildren, actualTerms)
@@ -318,28 +301,21 @@ object DebugGroup {
 class DebugImplication(val id: Int,
                        val description: Option[String],
                        val isInternal: Boolean,
-                       val term : Term, // Antecedent of the implication
+                       val condTerm : Term, // Antecedent of the implication
                        val originalExp: Option[Exp],
                        val finalExp: Option[Exp],
                        val children: InsertionOrderedSet[AnyDebugNode],
                        val actualTerms: InsertionOrderedSet[Term]) // The assumed implication(s)
                        extends DebugGroupNode[DebugImplication] {
-  override def filterTerm(t: Term): Option[DebugNode[DebugImplication]] = {
-    if (term.contains(t)) None
-    else {
-      val newChildren = children.flatMap(_.filterTerm(t))
-      Option.when(newChildren.nonEmpty)(withRemainingChildren(newChildren))
-    }
-  }
 
   override def withChildren(newChildren: InsertionOrderedSet[AnyDebugNode]): DebugImplication =
-    new DebugImplication(id, description, isInternal, term, originalExp, finalExp, newChildren, actualTerms)
+    new DebugImplication(id, description, isInternal, condTerm, originalExp, finalExp, newChildren, actualTerms)
 
   override def withTerms(newTerms: InsertionOrderedSet[Term]): DebugImplication =
-    new DebugImplication(id, description, isInternal, term, originalExp, finalExp, children, newTerms)
+    new DebugImplication(id, description, isInternal, condTerm, originalExp, finalExp, children, newTerms)
 
   override def headerString(config: DebugPrintConfiguration): String = {
-    if (config.printInternalTermRepresentation) s"$term ==>"
+    if (config.printInternalTermRepresentation) s"$condTerm ==>"
     else (finalExp, originalExp) match {
       case (Some(exp), _) => exp.toString + " ==>"
       case (None, Some(exp)) => exp.toString + " ==>"
@@ -349,14 +325,14 @@ class DebugImplication(val id: Int,
 }
 
 object DebugImplication {
-  def apply(description: Option[String], isInternal: Boolean, term: Term,
+  def apply(description: Option[String], isInternal: Boolean, condTerm: Term,
             originalExp: Option[Exp], finalExp: Option[Exp],
             children: InsertionOrderedSet[AnyDebugNode],
-            terms: InsertionOrderedSet[Term]
+            assumptionTerms: InsertionOrderedSet[Term]
            ): DebugImplication = {
     val originalExpSimp = originalExp.map(Simplifier.simplify(_, assumeWelldefinedness = true))
     val finalExpSimp = finalExp.map(Simplifier.simplify(_, assumeWelldefinedness = true))
-    new DebugImplication(DebugCounter.next(), description, isInternal, term, originalExpSimp, finalExpSimp, children, terms)
+    new DebugImplication(DebugCounter.next(), description, isInternal, condTerm, originalExpSimp, finalExpSimp, children, assumptionTerms)
   }
 }
 
@@ -371,13 +347,6 @@ class DebugQuantifier(val id: Int,
                       val children : InsertionOrderedSet[AnyDebugNode],
                       val actualTerms: InsertionOrderedSet[Term]) // The assumed quantification(s)
                       extends DebugGroupNode[DebugQuantifier] {
-  override def filterTerm(t: Term): Option[DebugNode[DebugQuantifier]] = {
-    if (tQvars.exists(_.contains(t))) None
-    else {
-      val newChildren = children.flatMap(_.filterTerm(t))
-      Option.when(newChildren.nonEmpty)(withRemainingChildren(newChildren))
-    }
-  }
 
   override def withChildren(newChildren: InsertionOrderedSet[AnyDebugNode]): DebugQuantifier =
     new DebugQuantifier(id, description, isInternal, quantifier, qvars, tQvars, triggers, tTriggers, newChildren, actualTerms)
@@ -408,6 +377,7 @@ class DebugInvariant(val id: Int,
                      val children: InsertionOrderedSet[AnyDebugNode],
                      val actualTerms: InsertionOrderedSet[Term])
                      extends DebugGroupNode[DebugInvariant] {
+
   override def description: Option[String] = Some("Loop invariants")
 
   override def isInternal: Boolean = false
@@ -417,11 +387,6 @@ class DebugInvariant(val id: Int,
 
   override def withTerms(newTerms: InsertionOrderedSet[Term]): DebugInvariant =
     new DebugInvariant(id, loopPos, children, newTerms)
-
-  override def filterTerm(t: Term): Option[DebugNode[DebugInvariant]] = {
-    val newChildren = children.flatMap(_.filterTerm(t))
-    Option.when(newChildren.nonEmpty)(withRemainingChildren(newChildren))
-  }
 
   override def headerString(config: DebugPrintConfiguration): String = s"Loop invariants (at $loopPos):"
 }
