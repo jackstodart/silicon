@@ -4,10 +4,8 @@ import org.jgrapht.alg.connectivity.GabowStrongConnectivityInspector
 import org.jgrapht.alg.cycle.CycleDetector
 import org.jgrapht.graph.{DefaultDirectedGraph, DefaultEdge}
 import org.jgrapht.traverse.TopologicalOrderIterator
-import viper.silicon.common.collections.immutable.InsertionOrderedSet
 import viper.silicon.debugger.ExportUtils._
-import viper.silicon.debugger.AnyDebugNode
-import viper.silicon.{Map, resources}
+import viper.silicon.Map
 import viper.silicon.resources.{FieldID, PredicateID}
 import viper.silicon.state.State.{DebugOldHeaps, TemporaryRecord}
 import viper.silicon.state._
@@ -18,7 +16,7 @@ import viper.silicon.verifier.Verifier
 import viper.silver.ast
 import viper.silver.ast.utility.Functions.allSubexpressions
 import viper.silver.ast.utility.Simplifier
-import viper.silver.ast.{Exp, LocalVar, PermExp, PermGeCmp, PermGtCmp, PermLeCmp, PermLtCmp, Program}
+import viper.silver.ast.{Exp, PermExp, Program}
 import viper.silver.utility.Common.Rational
 
 import java.nio.charset.StandardCharsets
@@ -107,6 +105,14 @@ class Translator(val obl: ProofObligation, val filename: String) {
     case l if l == currentHeapLabel || l == currentDomHeapLabel => isabelleCurrentHeap
     case DebugLabel(n) => s"h\\<^sub>$n"
     case _ => label.label
+  }
+
+  // Isabelle heap variable for a debug heap label (any "#..." suffix is ignored).
+  // Labels that cannot be resolved are written as MissingLabel, so they show up in the output.
+  private def heapName(label: String): String = {
+    val key = label.takeWhile(_ != '#')
+    if (key == currentHeapLabel.label) isabelleCurrentHeap
+    else printHeapLabel(heapLabelMap.getOrElse(key, MissingLabel))
   }
 
   // Definitions of fresh variables Silicon introduced, keyed by the fresh variable's term.
@@ -318,7 +324,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
         case ast.NamedDomainAxiom(name, _) => name + ": "
         case _ => ""
       }
-      strings += s"  assumes $axName\"${translateExp(ax.exp)}\""
+      strings += s"  assumes $axName\"${translateExp(ax.exp, heap = "h")}\""
     }
   }
 
@@ -336,7 +342,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
     // TODO: Pure functions can define their preconditions
     // Translate function body
     if (fn.body.isDefined) {
-      val fnRHS = translateExp(fn.body.get)
+      val fnRHS = translateExp(fn.body.get, heap = "h")
       val preString = if (fn.pres.nonEmpty) s"${fn.name}_pre $argString $META_ARR " else ""
       strings += s"  assumes ${fn.name}_def: \"$preString${fn.name} $argString \\<equiv>\n    $fnRHS\""
 
@@ -344,20 +350,20 @@ class Translator(val obl: ProofObligation, val filename: String) {
       getPrecPropagationExp(fn, obl.s.program) match {
         case None =>
         case Some(exp) =>
-          strings += s"  assumes ${fn.name}_calls: \"\\<And>$argStringWTypes. ${translateExp(exp)}\""
+          strings += s"  assumes ${fn.name}_calls: \"\\<And>$argStringWTypes. ${translateExp(exp, heap = "h")}\""
       }
     }
     // Postconditions
     if (fn.posts.nonEmpty) {
       strings += s"  assumes ${fn.name}_posts: \"\\<And>$argStringWTypes. ${fn.name}_pre $argString $META_ARR"
-      val postStrings = fn.posts.map(translateExp(_, parenthesisLevel = 35, resultString = Some(s"${fn.name} $argString")))
+      val postStrings = fn.posts.map(translateExp(_, heap = "h", parenthesisLevel = 35, resultString = Some(s"${fn.name} $argString")))
       val combined = "    " + postStrings.mkString("\n    \\<and> ")
       strings += combined + "\""
     }
     // Framing axioms
     if (!fn.isPure) {
       val argString2 = "h'" + argString.drop(1)
-      val footprint = fn.pres.filter(!_.isPure).map(translateExp(_, parenthesisLevel = 10, isFrameAxiom = true)).mkString(" \\<and> ")
+      val footprint = fn.pres.filter(!_.isPure).map(translateExp(_, heap = "h", parenthesisLevel = 10, isFrameAxiom = true)).mkString(" \\<and> ")
       strings += s"  assumes ${fn.name}_framing: \"" +
         s"${fn.name}_pre $argString \\<and> ${fn.name}_pre $argString2"
       strings += s"    \\<and> $footprint"
@@ -375,7 +381,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
     pred.getPureFragment match {
       case Some(exp) =>
         val predString = predicateAccess(pred.name, "h", pred.formalArgs.map(_.name))
-        val bodyString = translateExp(exp, parenthesisLevel = 51)
+        val bodyString = translateExp(exp, heap = "h", parenthesisLevel = 51)
         strings += s"  assumes unfold_${pred.name}: \"" +
           s"$predString $META_ARR\n    $bodyString\""
       case None =>
@@ -383,7 +389,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
     pred.getAccessFragment match {
       case Some(exp) =>
         val eqString = predicateEq(pred.name, "h", "h'", pred.formalArgs.map(_.name))
-        val bodyString = translateExp(exp, parenthesisLevel = 51, isFrameAxiom = true)
+        val bodyString = translateExp(exp, heap = "h", parenthesisLevel = 51, isFrameAxiom = true)
         strings += s"  assumes ${pred.name}_eq_def: \"$eqString $META_ARR"
         strings += s"    $bodyString\""
       case None =>
@@ -410,7 +416,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
 
     strings += "  (* Proof goal *)"
     obl.eAssertion.finalExp match {
-      case Some(exp) => strings += "  shows \"" + translateExp(exp) + "\""
+      case Some(exp) => strings += "  shows \"" + translateExp(exp, heap = isabelleCurrentHeap) + "\""
       case None => strings += "  shows \"" + translateTerm(obl.assertion) + "\""
     }
     strings += "  (* Complete proof here *)\n  sorry\n"
@@ -429,7 +435,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
           strings += s"  assumes store_${localVar.name}: \"${localVar.name} = $value\""
         case _ => freshVarDefinitions.get(term) match {
           case Some(varDef) =>
-            val value = translateExp(varDef.rhsNew)
+            val value = translateExp(varDef.rhsNew, heap = isabelleCurrentHeap)
             strings += s"  assumes store_${localVar.name}: \"${localVar.name} = $value\""
           case None => // No definition to print
         }
@@ -465,7 +471,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
     assert(chunk.resourceID == FieldID, "basicFieldChunkLocation got the wrong chunk...")
     val ref = chunk.argsExp match {
       // I think it should always have an argsExp ???
-      case Some(args) => translateExp(args.head, parenthesisLevel = 100)
+      case Some(args) => translateExp(args.head, heap = heapName(heapLabel.label), parenthesisLevel = 100)
       case None => translateTerm(chunk.args.head, parenthesisLevel = 100)
     }
     val domHeapLabel = heapLabelMap.getOrElse(heapLabel.label, MissingLabel)
@@ -490,10 +496,10 @@ class Translator(val obl: ProofObligation, val filename: String) {
     val locString = basicFieldChunkLocation(chunk, heapLabelMap(heapLabel.label)) // TODO: Idk what this is, simplify
     val valueString = freshVarDefinitions.get(chunk.args.head) match {
       case Some(varDef) =>
-        translateExp(varDef.rhsNew)
+        translateExp(varDef.rhsNew, heap = isabelleCurrentHeap)
       case None =>
         chunk.snapExp match {
-          case Some(exp) => translateExp(exp)
+          case Some(exp) => translateExp(exp, heap = isabelleCurrentHeap)
           // If the snapshot was first introduced in another heap, this gives that heap's location
           // (via `fieldVarDefinitions`), e.g. h_c:x.f = h_1:x.f when x.f is unchanged since h_1.
           // At the snapshot's first occurrence this is just the chunk's own location.
@@ -532,9 +538,9 @@ class Translator(val obl: ProofObligation, val filename: String) {
         val permCond = permCondSimpExp(perm)
         val permCondString = permCond match {
           case _: ast.TrueLit => ""
-          case _ => translateExp(permCond, oldHeapLabel = Some(domLabel.label)) + " \\<Longrightarrow> "
+          case _ => translateExp(permCond, heap = heapName(domLabel.label)) + " \\<Longrightarrow> "
         }
-        val rcvrString = translateExp(rcvr2, parenthesisLevel = 100)
+        val rcvrString = translateExp(rcvr2, heap = heapName(domLabel.label), parenthesisLevel = 100)
         val default = translateTerm(qfc.fvf)
           /*qfcSnapMapRenamings.get(qfc.fvf) match {
           case Some((_, str)) => str + " " + rcvrString
@@ -548,13 +554,13 @@ class Translator(val obl: ProofObligation, val filename: String) {
         val newRenamings = quantifiedVars.map(v => (v.name, cleanName(v)))
         val newRenames = storeRenames ++ newRenamings
         val rcvr = (for (inv <- qfc.invs.headOption; exps <- inv.invertibleExps; e <- exps.headOption)
-          yield translateExp(e, parenthesisLevel = 100, newRenames)).getOrElse("missingInvExp")
+          yield translateExp(e, heap = heapName(domLabel.label), parenthesisLevel = 100, renames = newRenames)).getOrElse("missingInvExp")
         val varString = argStringWithTypes(quantifiedVars, includeHeap = false)
         val freeRef = safeString(qfc.quantifiedVarExps.get.head.name)
-        val condString = translateExp(qfc.conditionExp.get, oldHeapLabel = Some(heapLabel.label), renames = newRenames) + s" $META_ARR"
+        val condString = translateExp(qfc.conditionExp.get, heap = heapName(domLabel.label), renames = newRenames) + s" $META_ARR"
         val permCond = permCondSimpExp(qfc.permValueExp.get) match {
           case ast.TrueLit() => ""
-          case e => translateExp(e, oldHeapLabel = Some(domLabel.label), renames = newRenames) + " \\<longrightarrow> "
+          case e => translateExp(e, heap = heapName(domLabel.label), renames = newRenames) + " \\<longrightarrow> "
         }
         val field = fieldAccess(qfc.id.name, printHeapLabel(domLabel), freeRef)
         val default = qfcSnapMapRenamings.get(qfc.fvf) match {
@@ -608,24 +614,26 @@ class Translator(val obl: ProofObligation, val filename: String) {
         else if (inAux && descriptionContains(debugExp, "branch")) {} // do nothing
         else {
           debugExp.finalExp match {
-            case Some(_: PermLeCmp) | Some(_: PermLtCmp) | Some(_: PermGeCmp) | Some(_: PermGtCmp) => // do nothing
+            case Some(_: ast.PermLeCmp) | Some(_: ast.PermLtCmp) | Some(_: ast.PermGeCmp) | Some(_: ast.PermGtCmp) =>
+              // do nothing
             case _ =>
-              recordPC(translateExp(debugExp.finalExp.getOrElse(debugExp.originalExp.get), renames = renames))
-              // strings += s"  assumes ${debugExp.id}: \"$prefix$assumptionString$suffix\""
+              recordPC(translateExp(debugExp.finalExp.getOrElse(debugExp.originalExp.get),
+                heap = isabelleCurrentHeap, renames = renames))
           }
         }
       case varDef: FreshVarDefinition =>
         if (usedVarDefinitions contains varDef)
-          recordPC(translateExp(varDef.finalExp.get, renames = renames))
+          recordPC(translateExp(varDef.finalExp.get, heap = isabelleCurrentHeap, renames = renames))
       case debugPre: DebugPrecondition =>
         val function = program.findFunction(debugPre.funExp.funcname)
-        if (function.pres.nonEmpty) {
-          val domHeapLabel = if (!function.isPure)
-            printHeapLabel(heapLabelMap.getOrElse(debugPre.heapLabel.label, debugPre.heapLabel)) + " "
-          else ""
-          val assumptionString = s"${debugPre.funExp.funcname}_pre $domHeapLabel" +
-            debugPre.finalArgs.get.map(translateExp(_, parenthesisLevel = 100, renames = renames)).mkString(" ")
-          recordPC(assumptionString)
+        val label = debugPre.heapLabel.label
+        // Skip the assumption if its heap is unknown: guessing a heap could state a fact about the wrong one,
+        // whereas dropping an assumption only weakens the lemma.
+        if (function.pres.nonEmpty && heapLabelMap.contains(label)) {
+          val heap = heapName(label)
+          val domHeap = if (!function.isPure) heap + " " else ""
+          val args = debugPre.finalArgs.get.map(translateExp(_, heap = heap, parenthesisLevel = 100, renames = renames))
+          recordPC(s"${debugPre.funExp.funcname}_pre $domHeap" + args.mkString(" "))
         }
       case quantifier: DebugQuantifier =>
         val varRenames = quantifier.qvars.map(v => (v.toString, v.toString.takeWhile(c => c != '@' && c != '$')))
@@ -635,7 +643,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
           translateDebugNode(_, prefix + qvarString, suffix, newRenames, inAux = inAux) }
       case implication: DebugImplication =>
         val LHS = if (implication.isInternal) translateTerm(implication.condTerm, renames = renames)
-        else translateExp(implication.finalExp.get, renames = renames)
+        else translateExp(implication.finalExp.get, heap = isabelleCurrentHeap, renames = renames)
         implication.children.toSeq.sortBy(_.id) foreach {
           translateDebugNode(_, prefix + s"$LHS \\<longrightarrow> (", ")" + suffix, renames, inAux = inAux) }
       case invariant: DebugInvariant =>
@@ -666,7 +674,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
       return wrap(basicFieldChunkLocation(chunk, heapLabel), 100)
     } else if (singletonQFCs contains term) {
       val (chunk, heapLabel) = singletonQFCs(term)
-      val location = fieldAccess(chunk.id.name, printHeapLabel(heapLabel), translateExp(chunk.singletonRcvrExp.get))
+      val location = fieldAccess(chunk.id.name, printHeapLabel(heapLabel), translateExp(chunk.singletonRcvrExp.get, heap = heapName(heapLabel.label)))
       return wrap(location, 100)
     }
 
@@ -810,21 +818,19 @@ class Translator(val obl: ProofObligation, val filename: String) {
     }
   }
 
+  // `heap` is the Isabelle heap variable that heap-dependent subexpressions are read from:
+  // "h" inside function/predicate definitions, isabelleCurrentHeap in the lemma, or heapName(label).
   private def translateExp(e: Exp,
+                           heap: String,
                            parenthesisLevel: Int = 0,
                            renames: immutable.Map[String, String] = storeRenames,
                            isFrameAxiom: Boolean = false,
                            variablePrime: Boolean = false,
-                           resultString: Option[String] = None,
-                           oldHeapLabel: Option[String] = None): String = {
-    def rec(e2: Exp, pLevel: Int): String = translateExp(e2, pLevel, renames, isFrameAxiom, variablePrime, resultString, oldHeapLabel)
+                           resultString: Option[String] = None): String = {
+    def rec(e2: Exp, pLevel: Int): String = translateExp(e2, heap, pLevel, renames, isFrameAxiom, variablePrime, resultString)
     def wrap(s: String, pLevel: Int): String = if (pLevel <= parenthesisLevel) s"($s)" else s
     def recOp(left: Exp, op: String, right: Exp, pLevel: Int): String = {
       wrap(rec(left, pLevel) + s" $op " + rec(right, pLevel), pLevel)
-    }
-    val domOldHeapLabel = oldHeapLabel match {
-      case Some(label) => printHeapLabel(heapLabelMap(label.takeWhile(_ != '#')))
-      case _ => "h"
     }
 
     e match {
@@ -850,7 +856,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
         val rPLevel = if (right.isInstanceOf[ast.And]) 34 else 35
         wrap(rec(left, lPLevel) + " \\<and> " + rec(right, rPLevel), 35)
       case ast.Implies(left, right) =>
-        val translation = translateExp(left, 25, renames, isFrameAxiom = false, variablePrime, resultString, oldHeapLabel) +
+        val translation = translateExp(left, heap, 25, renames, isFrameAxiom = false, variablePrime, resultString) +
           " \\<longrightarrow> " + rec(right, 25)
         wrap(translation, 25)
       case ast.MagicWand(left, right) => rec(left, 50) + " \\<longrightarrow> " + rec(right, 50) // TODO: remove?
@@ -869,7 +875,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
       case ast.FieldAccessPredicate(loc, _) =>
         if (isFrameAxiom) {
           val loc1 = rec(loc.rcv, 100)
-          val loc2 = translateExp(loc.rcv, 100, renames, isFrameAxiom, variablePrime = true, resultString)
+          val loc2 = translateExp(loc.rcv, heap, 100, renames, isFrameAxiom, variablePrime = true, resultString)
           s"${fieldAccess(loc.field.name, "h", loc1)} = ${fieldAccess(loc.field.name, "h'", loc2)}"
         }
         else "undefined"
@@ -877,7 +883,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
         if (isFrameAxiom){
           wrap(predicateEq(loc.predicateName, "h", "h'", loc.args.map(rec(_, eqArgLevel(loc.args.length)))), 100)
         } else {
-          wrap(predicateAccess(loc.predicateName, "h", loc.args.map(rec(_, 0))), 100)
+          wrap(predicateAccess(loc.predicateName, heap, loc.args.map(rec(_, 0))), 100)
         }
 
       case ast.FuncApp(funcname, args) =>
@@ -885,32 +891,32 @@ class Translator(val obl: ProofObligation, val filename: String) {
         val og_fn = funcname.takeWhile(c => c != '$' && c != '%')
         val maybeHeap = obl.s.program.findFunctionOptionally(og_fn) match {
           case None => ""
-          case Some(fn) => if (fn.isPure) "" else " " + domOldHeapLabel
+          case Some(fn) => if (fn.isPure) "" else " " + heap
         }
         wrap(safeString(funcname) + maybeHeap + args.map(a => " " + wrap(rec(a, 100), 100)).mkString(""), 100)
       case ast.DomainFuncApp(funcname, args, _) =>
         wrap(funcname + " " + args.map(rec(_, 100)).mkString(" "), 100)
       case ast.FieldAccess(rcv, field) =>
-        val heapString = (for (oldLabel <- oldHeapLabel; keyLabel <- heapLabelMap.get(oldLabel.takeWhile(_ != '#')))
-          yield printHeapLabel(keyLabel)).getOrElse("h")
-          wrap(fieldAccess(field.name, heapString, rec(rcv, 100)), 100)
+        wrap(fieldAccess(field.name, heap, rec(rcv, 100)), 100)
 
       case ast.CondExp(cond, thn, els) => "(if " + rec(cond, 10) + " then " + rec(thn, 10) +
         " else " + rec(els, 10) + ")"
       case ast.Unfolding(_, body) => rec(body, parenthesisLevel)
       case ast.Asserting(_, body) => rec(body, parenthesisLevel)
-      case ast.Old(exp) => translateExp(exp, parenthesisLevel, renames, isFrameAxiom, variablePrime, resultString, Some("old"))
+      // Labels without a recorded debug heap print as missingHeapLabel (see heapName)
+      case ast.Old(exp) =>
+        translateExp(exp, heapName("old"), parenthesisLevel, renames, isFrameAxiom, variablePrime, resultString)
       case ast.LabelledOld(exp, oldLabel) =>
-        translateExp(exp, parenthesisLevel, renames, isFrameAxiom, variablePrime, resultString, Some(oldLabel))
+        translateExp(exp, heapName(oldLabel), parenthesisLevel, renames, isFrameAxiom, variablePrime, resultString)
       case ast.DebugLabelledOld(exp, oldLabel) =>
-        translateExp(exp, parenthesisLevel, renames, isFrameAxiom, variablePrime, resultString, Some(oldLabel))
+        translateExp(exp, heapName(oldLabel), parenthesisLevel, renames, isFrameAxiom, variablePrime, resultString)
       case ast.Let(variable, exp, body) =>
         wrap(s"let ${safeString(variable.name)} = ${rec(exp, 10)} in ${rec(body, 10)}", 10)
       case ast.Forall(vars, _, exp) =>
         val varRenames = vars.map(v => (v.name, cleanName(v)))
         val newRenames = renames ++ varRenames
         val varString = varRenames.map(_._2).mkString(" ")
-        val bodyString = translateExp(exp, 10, newRenames, isFrameAxiom, variablePrime, resultString, oldHeapLabel)
+        val bodyString = translateExp(exp, heap, 10, newRenames, isFrameAxiom, variablePrime, resultString)
         wrap(s"\\<forall>$varString. $bodyString", 10)
       case ast.Exists(variables, _, exp) =>
         wrap("\\<exists>" + variables.map(v => safeString(v.name)).mkString(" ") + ". " + rec(exp, 10), 10)
