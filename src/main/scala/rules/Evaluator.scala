@@ -213,8 +213,7 @@ object evaluator extends EvaluationRules {
             val s2a = if (debugOn && s.isRecordingHeaps) v2.recordIntermediateHeap(s2, EvalExp(fa)) else s2
             val newFa = Option.when(debugOn)({
               val debugLabel = v2.getDebugOldLabel(s2a, fa.pos)
-              if (s1.isEvalInOld) ast.FieldAccess(eRcvr.get, fa.field)(fa.pos, fa.info, fa.errT)
-              else ast.DebugLabelledOld(ast.FieldAccess(eRcvr.get, fa.field)(), debugLabel)(fa.pos, fa.info, fa.errT)
+              ast.DebugLabelledOld(ast.FieldAccess(eRcvr.get, fa.field)(), debugLabel)(fa.pos, fa.info, fa.errT)
             })
             Q(s2a, snap, newFa, v2)
           })
@@ -635,7 +634,7 @@ object evaluator extends EvaluationRules {
 
           val funcAppNew = eArgsNew.map(args => ast.FuncApp(funcName, args)(fapp.pos, fapp.info, fapp.typ, fapp.errT))
           val joinExp = Option.when(debugOn)({
-            if (s1a.isEvalInOld || func.pres.forall(_.isPure)) funcAppNew.get
+            if (func.pres.forall(_.isPure)) funcAppNew.get
             else ast.DebugLabelledOld(funcAppNew.get, debugLabel)(fapp.pos, fapp.info, fapp.errT)
           })
           /* TODO: Does it matter that the above filterNot does not filter out quantified
@@ -728,7 +727,7 @@ object evaluator extends EvaluationRules {
                                moreJoins = s2.moreJoins,
                                assertReadAccessOnly = s2.assertReadAccessOnly)
               val funcAppNewOld = Option.when(debugOn)({
-                if (s3a.isEvalInOld || func.pres.forall(_.isPure)) funcAppNew.get
+                if (func.pres.forall(_.isPure)) funcAppNew.get
                 else ast.DebugLabelledOld(funcAppNew.get, debugLabel)(fapp.pos, fapp.info, fapp.errT)
               })
               QB(s3a, (tFApp, funcAppNewOld), v3)})
@@ -756,8 +755,7 @@ object evaluator extends EvaluationRules {
               val unfoldingNew = eArgsNew.map(args => uf.copy(acc = acc.copy(loc = pa.copy(args = args)(pa.pos, pa.info, pa.errT),
                 permExp = Some(ePermNew.get))(acc.pos, acc.info, acc.errT))(uf.pos, uf.info, uf.errT))
               val joinExp = Option.when(debugOn)({
-                if (s1.isEvalInOld) unfoldingNew.get
-                else ast.DebugLabelledOld(unfoldingNew.get, v2.getDebugOldLabel(s2a, uf.pos))(uf.pos, uf.info, uf.errT)
+                ast.DebugLabelledOld(unfoldingNew.get, v2.getDebugOldLabel(s2a, uf.pos))(uf.pos, uf.info, uf.errT)
               })
               v2.decider.assert(IsPositive(tPerm), analysisInfos) { // TODO: Replace with permissionSupporter.assertNotNegative
                 case true =>
@@ -848,8 +846,7 @@ object evaluator extends EvaluationRules {
 
       case apl@ast.Applying(wand, eIn) =>
         val joinExp = Option.when(debugOn)({
-          if (s.isEvalInOld) apl
-          else ast.DebugLabelledOld(apl, v.getDebugOldLabel(s, apl.pos))(apl.pos, apl.info, apl.errT)
+          ast.DebugLabelledOld(apl, v.getDebugOldLabel(s, apl.pos))(apl.pos, apl.info, apl.errT)
         })
         val s0 = if (debugOn && s.isRecordingHeaps) v.recordIntermediateHeap(s, EvalExp(apl)) else s
         joiner.join[(Term, Option[ast.Exp]), (Term, Option[ast.Exp])](s0, v, analysisInfos)((s1, v1, QB) =>
