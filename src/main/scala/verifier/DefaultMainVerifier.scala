@@ -310,6 +310,7 @@ class DefaultMainVerifier(config: Config,
           }
           val elapsed = System.currentTimeMillis() - startTime
 
+          reportExternalProofs(results)
           reporter report VerificationResultMessage(s"silicon", method, elapsed, condenseToViperResult(results))
           logger debug s"Silicon finished verification of method `${method.name}` in ${viper.silver.reporter.format.formatMillisReadably(elapsed)} seconds with the following result: ${condenseToViperResult(results).toString}"
 
@@ -332,6 +333,7 @@ class DefaultMainVerifier(config: Config,
           }
           val elapsed = System.currentTimeMillis() - startTime
 
+          reportExternalProofs(results)
           reporter report VerificationResultMessage(s"silicon"/*, cfg*/, elapsed, condenseToViperResult(results))
           logger debug s"Silicon finished verification of method `CFG` in ${viper.silver.reporter.format.formatMillisReadably(elapsed)} seconds with the following result: ${condenseToViperResult(results).toString}"
 
@@ -675,4 +677,28 @@ class DefaultMainVerifier(config: Config,
     */
   private def extractAllVerificationResults(res: VerificationResult): Seq[VerificationResult] =
     res :: res.previous.toList
+
+  /**
+    * Reports one warning per proof obligation that was delegated to Isabelle (see [[ExternalProof]]).
+    * Such obligations do not cause verification to fail, but the user must still complete the exported proofs.
+    * An assertion reached on several paths yields several obligations, each reported with its branch conditions.
+    * Only repeated occurrences of the same result object (by reference) are dropped.
+    */
+  private def reportExternalProofs(results: Seq[VerificationResult]): Unit = {
+    val externalProofs = results.foldLeft(Vector.empty[ExternalProof]) {
+      case (acc, ep: ExternalProof) if !acc.exists(_ eq ep) => acc :+ ep
+      case (acc, _) => acc
+    }
+    if (externalProofs.nonEmpty) {
+      val warnings = externalProofs.map(ep => {
+        val path =
+          if (ep.branchConditions.isEmpty) ""
+          else s" on the path where ${ep.branchConditions.mkString(" && ")}"
+        VerifierWarning(
+          s"Assertion ${ep.assertion.exp} was not checked by Silicon$path; its proof must be completed in Isabelle.",
+          ep.assertion.pos)
+      })
+      reporter report WarningsDuringVerification(warnings)
+    }
+  }
 }

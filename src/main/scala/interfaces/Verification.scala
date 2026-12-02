@@ -7,10 +7,9 @@
 package viper.silicon.interfaces
 
 import viper.silver.ast
-import viper.silver.ast.Program
+import viper.silver.ast.{Assert, Program}
 import viper.silver.utility.Common.OptionOps
 import viper.silver.verifier._
-
 import viper.silicon.common.collections.immutable.InsertionOrderedSet
 import viper.silicon.debugger.{AnyDebugNode, DebugAxiom, DebugExp}
 import viper.silicon.dependencyAnalysis.graphInterpretation.IntraproceduralGraphResult
@@ -93,6 +92,13 @@ sealed abstract class NonFatalResult extends VerificationResult {
 
 case class Success() extends NonFatalResult {
   override val toString = "Success"
+}
+
+/** One proof obligation for `assertion`, exported to Isabelle instead of being checked by Silicon.
+  * An assertion reached on several paths yields one result per path, distinguished by `branchConditions`.
+  */
+case class ExternalProof(assertion: Assert, branchConditions: Seq[ast.Exp]) extends NonFatalResult {
+  override val toString = s"Assertion $assertion must be proven in Isabelle."
 }
 
 case class Unreachable() extends NonFatalResult {

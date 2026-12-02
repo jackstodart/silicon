@@ -588,7 +588,9 @@ object executor extends ExecutionRules {
               val de = DebugExp(True, Some(a), Some(finalExp), isInternal = false)
               val obl = ProofObligation(s2, v2, False, de, AssertionInIsabelle(assert))
               DebugExporter.exportIsabelle(obl)
-              Success()
+              val branchConditions = v2.decider.pcs.branchConditionExps.map(_._1)
+                .filterNot(_.isInstanceOf[ast.TrueLit]) /* remove "true" bcs introduced by BigAnd */
+              ExternalProof(assert, branchConditions)
             }))
           r combine exec2(state, ast.Inhale(a)(assert.pos, assert.info, assert.errT), v, analysisInfos1)(Q)
         } else {

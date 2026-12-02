@@ -8,7 +8,7 @@ package viper.silicon
 
 import java.util.concurrent.ExecutionException
 import viper.silver.verifier.{AbortedExceptionally => VprAbortedExceptionally, Failure => VprFailure, Success => VprSuccess, VerificationResult => VprVerificationResult}
-import viper.silicon.interfaces.{Failure, Success, Unreachable, VerificationResult}
+import viper.silicon.interfaces.{ExternalProof, Failure, Success, Unreachable, VerificationResult}
 
 package object reporting {
   /** Extract the root exception that has been wrapped in one or more `ExecutionException`s. */
@@ -45,7 +45,7 @@ package object reporting {
 
   def convertToViperResult(result: VerificationResult): VprVerificationResult = {
     result match {
-      case Success() | Unreachable() => VprSuccess
+      case Success() | Unreachable() | ExternalProof(_, _) => VprSuccess
       case Failure(message, _) => VprFailure(Seq(message))
     }
   }
