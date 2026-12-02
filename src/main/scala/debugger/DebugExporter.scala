@@ -125,6 +125,19 @@ class Translator(val obl: ProofObligation, val filename: String) {
   private def isFreshVar(term: Term): Boolean =
     freshVarDefinitions.contains(term)
 
+  /** Whether `term` is a projection of a snapshot variable, i.e. of the form
+    * `SortWrapper? (First|Second)* Var`, such as `First(Second(t@6))`. Such terms are created when
+    * producing an assertion, rather than by a call to `fresh`, so have no `FreshVarDefinition`.
+    */
+  @tailrec
+  private def isSnapshotPath(term: Term): Boolean = term match {
+    case terms.SortWrapper(t, _) => isSnapshotPath(t)
+    case terms.First(t) => isSnapshotPath(t)
+    case terms.Second(t) => isSnapshotPath(t)
+    case _: terms.Var => true
+    case _ => false
+  }
+
   /* Maps SSA versions of local variables to a current store variable
    * If x -> x_2; y -> y_3, z -> y_3
    * Then result maps x_2 -> x; y_3 -> y
@@ -152,7 +165,8 @@ class Translator(val obl: ProofObligation, val filename: String) {
     debugHeaps.sortBy { case (DebugLabel(n), _) => n } ++ labelledHeaps.sortBy(_._1.label)
   }
 
-  /** `fieldVarDefinitions` maps terms that are fresh variable definitions to their first heap occurrence.
+  /** `fieldVarDefinitions` maps field chunk snapshots that are fresh variable definitions or snapshot projections
+    *   (see `isSnapshotPath`) to their first heap occurrence.
     * When printing, these terms should all be replaced by this field chunk.
     * `predicateChunks` maps predicate snapshots to their first heap occurrence.
     * `qfcSnapMapRenamings` maps snapshot maps to their first heap occurrence, and a renaming of the snapshot map that
@@ -178,10 +192,14 @@ class Translator(val obl: ProofObligation, val filename: String) {
       for (chunk <- record.heap.values) {
         chunk match {
           case bfc: BasicChunk if bfc.resourceID == FieldID =>
-            // If the chunk's term is a fresh variable, add it to the replacements
-            if ((isFreshVar(bfc.snap)) && !(fields contains bfc.snap) && permIsPositive(bfc.perm)) {
-              fields += bfc.snap -> (bfc, label)
-              usedDefs += freshVarDefinitions(bfc.snap)
+            // If the chunk's term is a fresh variable or a snapshot projection, add it to the replacements
+            if (!(fields contains bfc.snap) && permIsPositive(bfc.perm)) {
+              if (isFreshVar(bfc.snap)) {
+                fields += bfc.snap -> (bfc, label)
+                usedDefs += freshVarDefinitions(bfc.snap)
+              } else if (isSnapshotPath(bfc.snap)) {
+                fields += bfc.snap -> (bfc, label)
+              }
             }
           case bpc: BasicChunk if bpc.resourceID == PredicateID =>
             if (!(predicates contains bpc.snap) && permIsPositive(bpc.perm))
@@ -208,7 +226,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
   }
 
   private val fieldReplacementsByName: immutable.Map[String, (BasicChunk, HeapLabel)] =
-    fieldVarDefinitions.collect { case (terms.Var(id, _, _), loc) => nameWithoutVersion(id.name) -> loc }
+    fieldVarDefinitions.collect { case (t@terms.Var(id, _, _), loc) if isFreshVar(t) => nameWithoutVersion(id.name) -> loc }
 
 
   /* -------------------------------------------------------------------------------------------- *
@@ -432,7 +450,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
       else {
         label match {
           case DebugLabel(n) => strings += s"  (* Heap $n *)"
-          case _ => strings += s"  (* Heap $label *)"
+          case _ => strings += s"  (* Heap ${label.label} *)"
         }
       }
       for ((chunk, idx) <- record.heap.values.zipWithIndex) {
@@ -476,7 +494,10 @@ class Translator(val obl: ProofObligation, val filename: String) {
       case None =>
         chunk.snapExp match {
           case Some(exp) => translateExp(exp)
-          case None => locString // TODO: I think this means it is the original snap location, is this always true?
+          // If the snapshot was first introduced in another heap, this gives that heap's location
+          // (via `fieldVarDefinitions`), e.g. h_c:x.f = h_1:x.f when x.f is unchanged since h_1.
+          // At the snapshot's first occurrence this is just the chunk's own location.
+          case None => translateTerm(chunk.snap)
         }
     }
     permCondSimplified(chunk.perm) match {
