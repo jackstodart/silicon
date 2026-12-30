@@ -573,7 +573,8 @@ object executor extends ExecutionRules {
 
       case assert @ ast.Assert(a) =>
         val pve = AssertFailed(assert)
-        val proveExternally = assert.info.hasAnnotation(isabelleAnnotation)
+        // Exporting needs the expressions that are only recorded in debug mode
+        val proveExternally = debugOn && assert.info.hasAnnotation(isabelleAnnotation)
         val s0 = if (debugOn) v.startKeyHeap(s, oldLabel, ExecStmt(assert)) else s
 
         // needed to ensure that each top-level conjunct gets a dedicated assertion node

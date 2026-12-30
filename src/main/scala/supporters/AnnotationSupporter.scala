@@ -9,6 +9,7 @@ package viper.silicon.supporters
 import viper.silicon.Config.JoinMode.JoinMode
 import viper.silicon.Config.StateConsolidationMode._
 import viper.silicon.Config.{ExhaleMode, JoinMode, StateConsolidationMode}
+import viper.silicon.verifier.Verifier
 import viper.silicon.{Map, toMap}
 import viper.silver.ast
 import viper.silver.ast.{AnnotationInfo, Infoed, Program}
@@ -125,19 +126,22 @@ object AnnotationSupporter {
   }
 
   def checkIsabelleAnnotations(p: Program, reporter: Reporter): Unit = {
+    var foundValidAnnotation = false
     p visit {
       case node: Infoed =>
         node.info.getUniqueInfo[AnnotationInfo] match {
           case Some(annInfo) =>
             if (annInfo.values.contains(isabelleAnnotation))
               node match {
-                case _: ast.Assert
-                     | _: ast.Asserting => // do nothing, valid annotation
+                case _: ast.Assert => foundValidAnnotation = true
                 case _ => // any other node is invalid
                   reporter report AnnotationWarning(s"Invalid $isabelleAnnotation will be ignored.")
               }
           case None =>
         }
     }
+    if (foundValidAnnotation && !Verifier.config.enableDebugging())
+      reporter report AnnotationWarning(
+        s"@$isabelleAnnotation requires --enableDebugging. Annotations will be ignored and the assertions checked by Silicon.")
   }
 }
