@@ -131,6 +131,33 @@ class Translator(val obl: ProofObligation, val filename: String) {
   private def isFreshVar(term: Term): Boolean =
     freshVarDefinitions.contains(term)
 
+  private def isSingletonFvfAxiom(debugExp: DebugExp): Boolean =
+    debugExp.isInternal && debugExp.description.exists(_.contains("singleton-FVF"))
+
+  // Whether `value` is a temporary that Silicon introduced for the right-hand side of an assignment to the field at `loc`.
+  // Such temporaries do not occur in any source-level expression, so they can be replaced by their definition.
+  private def isFieldTemporary(loc: terms.Lookup, value: Term): Boolean =
+    freshVarDefinitions.get(value).exists(_.targetName == loc.field)
+
+  // Definitions of fresh variables that are assigned to a singleton quantified field chunk.
+  // The singleton-FVF axiom only equates the location with the variable, so the definition is needed for its value.
+  // Excludes field temporaries, which are inlined, and variables in the store, which are defined by translateStore.
+  private val singletonValueDefinitions: immutable.Set[FreshVarDefinition] = {
+    def collect(node: AnyDebugNode): Iterable[FreshVarDefinition] = node match {
+      case debugExp: DebugExp if isSingletonFvfAxiom(debugExp) => debugExp.term match {
+        case terms.BuiltinEquals(loc: terms.Lookup, value)
+          if !isFieldTemporary(loc, value) && !store.termValues.exists(_._2 == value) => freshVarDefinitions.get(value)
+        case _ => None
+      }
+      case group: DebugGroup => group.children.flatMap(collect)
+      case invariant: DebugInvariant => invariant.children.flatMap(collect)
+      case implication: DebugImplication => implication.children.flatMap(collect)
+      case quantifier: DebugQuantifier => quantifier.children.flatMap(collect)
+      case _ => None
+    }
+    obl.assumptionsExp.toSeq.flatMap(collect).toSet
+  }
+
   /** Whether `term` is a projection of a snapshot variable, i.e. of the form
     * `SortWrapper? (First|Second)* Var`, such as `First(Second(t@6))`. Such terms are created when
     * producing an assertion, rather than by a call to `fresh`, so have no `FreshVarDefinition`.
@@ -218,7 +245,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
               quantFields += (qfc.snapshotMap -> (qfc, mapLabel))
             }
           case qfc: QuantifiedFieldChunk if qfc.singletonRcvr.isDefined =>
-            if (!(singletons contains qfc.singletonRcvr.get)) {
+            if (!(singletons contains qfc.snapshotMap)) {
               // TODO: I don't check permission yet, not sure if we have to
               singletons += qfc.snapshotMap -> (qfc, label)
             }
@@ -338,12 +365,12 @@ class Translator(val obl: ProofObligation, val filename: String) {
   private def defineFunction(fn: ast.Function): Unit = {
     val argString = (if (fn.isPure) "" else "h ") + fn.formalArgs.map(_.name).mkString(" ")
     val argStringWTypes = argStringWithTypes(fn.formalArgs, !fn.isPure)
+    val preString = if (fn.pres.nonEmpty) s"${fn.name}_pre $argString $META_ARR " else ""
 
     // TODO: Pure functions can define their preconditions
     // Translate function body
     if (fn.body.isDefined) {
       val fnRHS = translateExp(fn.body.get, heap = "h")
-      val preString = if (fn.pres.nonEmpty) s"${fn.name}_pre $argString $META_ARR " else ""
       strings += s"  assumes ${fn.name}_def: \"$preString${fn.name} $argString \\<equiv>\n    $fnRHS\""
 
       // Translate internal function calls
@@ -355,7 +382,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
     }
     // Postconditions
     if (fn.posts.nonEmpty) {
-      strings += s"  assumes ${fn.name}_posts: \"\\<And>$argStringWTypes. ${fn.name}_pre $argString $META_ARR"
+      strings += s"  assumes ${fn.name}_posts: \"\\<And>$argStringWTypes. $preString"
       val postStrings = fn.posts.map(translateExp(_, heap = "h", parenthesisLevel = 35, resultString = Some(s"${fn.name} $argString")))
       val combined = "    " + postStrings.mkString("\n    \\<and> ")
       strings += combined + "\""
@@ -476,6 +503,13 @@ class Translator(val obl: ProofObligation, val filename: String) {
     }
     val domHeapLabel = heapLabelMap.getOrElse(heapLabel.label, MissingLabel)
     fieldAccess(chunk.id.name, printHeapLabel(domHeapLabel), ref)
+  }
+
+  // Returns the location of a singleton quantified field chunk, e.g. "heap:x.f".
+  private def singletonLocation(chunk: QuantifiedFieldChunk, heapLabel: HeapLabel): String = {
+    val rcvr = translateExp(Simplifier.simplify(chunk.singletonRcvrExp.get), heap = heapName(heapLabel.label), parenthesisLevel = 100)
+    val domHeapLabel = heapLabelMap.getOrElse(heapLabel.label, MissingLabel)
+    fieldAccess(chunk.id.name, printHeapLabel(domHeapLabel), rcvr)
   }
 
   private def translateChunk(chunk: Chunk, heapLabel: HeapLabel, idx: Int): Unit = {
@@ -604,8 +638,14 @@ class Translator(val obl: ProofObligation, val filename: String) {
 
     debugNode match {
       case debugExp: DebugExp if debugExp.isInternal =>
-        if (debugExp.description.exists(_.contains("singleton-FVF"))) {
-          strings += s"  assumes ${debugExp.id}: \"${translateTerm(debugExp.term)}\""
+        if (isSingletonFvfAxiom(debugExp)) {
+          val axiom = debugExp.term match {
+            case terms.BuiltinEquals(loc: terms.Lookup, value) if isFieldTemporary(loc, value) =>
+              val rhs = freshVarDefinitions(value).rhsNew
+              s"${translateTerm(loc, 50)} = ${translateExp(rhs, heap = isabelleCurrentHeap, parenthesisLevel = 50)}"
+            case term => translateTerm(term)
+          }
+          strings += s"  assumes ${debugExp.id}: \"$axiom\""
         }
         // do nothing TODO: do I need to keep the quantified precs?
       case debugExp: DebugExp if !debugExp.isInternal =>
@@ -622,7 +662,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
           }
         }
       case varDef: FreshVarDefinition =>
-        if (usedVarDefinitions contains varDef)
+        if ((usedVarDefinitions contains varDef) || (singletonValueDefinitions contains varDef))
           recordPC(translateExp(varDef.finalExp.get, heap = isabelleCurrentHeap, renames = renames))
       case debugPre: DebugPrecondition =>
         val function = program.findFunction(debugPre.funExp.funcname)
@@ -674,8 +714,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
       return wrap(basicFieldChunkLocation(chunk, heapLabel), 100)
     } else if (singletonQFCs contains term) {
       val (chunk, heapLabel) = singletonQFCs(term)
-      val location = fieldAccess(chunk.id.name, printHeapLabel(heapLabel), translateExp(chunk.singletonRcvrExp.get, heap = heapName(heapLabel.label)))
-      return wrap(location, 100)
+      return wrap(singletonLocation(chunk, heapLabel), 100)
     }
 
     term match {
@@ -796,6 +835,19 @@ class Translator(val obl: ProofObligation, val filename: String) {
       case terms.First(snap) => "F" + rec(snap, parenthesisLevel)
       case terms.Second(snap) => "S" + rec(snap, parenthesisLevel)
       // Quantified Permissions
+      case terms.Lookup(_, fvf, at) if singletonQFCs contains fvf =>
+        // A singleton snapshot map is translated to its only location, so it must not be applied to a receiver.
+        // Its value at any other receiver is unspecified, so there it is left as an uninterpreted function.
+        val (chunk, heapLabel) = singletonQFCs(fvf)
+        if (chunk.singletonRcvr.contains(at)) wrap(singletonLocation(chunk, heapLabel), 100)
+        else {
+          val mapName = fvf match {
+            case terms.Var(id, _, _) => safeId(id)
+            case terms.App(applicable, _) => safeId(applicable.id)
+            case _ => s"${chunk.id.name}_unknownMap"
+          }
+          wrap(s"$mapName ${rec(at, 100)}", 100)
+        }
       case terms.Lookup(_, fvf, at) =>
         s"${rec(fvf, 0)} ${rec(at, 100)}"
       case terms.PermLookup(field, pm, at) => "undefined"
