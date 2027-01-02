@@ -15,7 +15,7 @@ import viper.silver.verifier.Verifier
 
 class SiliconTests extends SilSuite {
   private val siliconTestDirectories =
-    Seq("consistency")
+    Seq("consistency", "wildcards")
 
   private val silTestDirectories =
     Seq("all",

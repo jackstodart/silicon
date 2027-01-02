@@ -1769,9 +1769,14 @@ object quantifiedChunkSupporter extends QuantifiedChunkSupport {
               codomainQVars, codomainQVarsExp, condition, conditionExp, optQVarValues, perms, permsExp, constrainPermissions, ch, permsTaken, permsTakenExp, v)
 
           if (constrainPermissions) {
-            v.decider.prover.comment(s"Constrain original permissions $perms")
-
-            v.decider.assume(permissionConstraint, Option.when(debugOn)(DebugExp.awaitTerm(permissionConstraintExp, permissionConstraintExp)), analysisInfos)
+            /* If no suitable wildcard is known to exist, the constraint must not be assumed. The
+             * checks below then fail unless the permissions are sufficient regardless. */
+            if (optQVarValues.isDefined || wildcardExists(codomainQVars, condition, perms, ch.perm, s, v, analysisInfos)) {
+              v.decider.prover.comment(s"Constrain original permissions $perms")
+              v.decider.assume(permissionConstraint, Option.when(debugOn)(DebugExp.awaitTerm(permissionConstraintExp, permissionConstraintExp)), analysisInfos)
+            } else {
+              v.decider.prover.comment(s"Cannot constrain original permissions $perms: no positive lower bound known")
+            }
             remainingChunks =
               remainingChunks :+ v.chunkFactory.permMinus(ch, permsTaken, permsTakenExp, analysisInfos)
           } else {
@@ -1823,6 +1828,39 @@ object quantifiedChunkSupporter extends QuantifiedChunkSupport {
     v.symbExLog.closeScope(sepIdentifier)
 
     (success, s.copy(functionRecorder = currentFunctionRecorder), remainingChunks, untouchedChunks)
+  }
+
+  /** Checks that the constrainable wildcards in `perms` can be chosen such that, for all `qvars`
+    * satisfying `condition`, `perms` is less than `held` wherever the latter is not none. */
+  private def wildcardExists(qvars: Seq[Var],
+                             condition: Term,
+                             perms: Term,
+                             held: Term,
+                             s: State,
+                             v: Verifier,
+                             analysisInfos: AnalysisInfos)
+                            : Boolean = {
+    lazy val macros = v.decider.macroDecls.map(m => m.id.name -> m).toMap
+    val syntactic = new FiniteRange(qvars.toSet, macros.get)(condition, Seq(perms, held))
+
+    syntactic || {
+      /* Otherwise, try a concrete amount. Smaller amounts then work as well, so this is compatible
+       * with other constraints on the same wildcard, unless `held` itself depends on it. */
+      def expand(t: Term): Term = t.transform {
+        case App(m: Macro, args) if macros.contains(m.id.name) =>
+          val decl = macros(m.id.name)
+          expand(decl.body.replace(decl.args, args))
+      }()
+      val wildcards = s.constrainableARPs.toSeq
+      val heldExpanded = expand(held)
+      !wildcards.exists(heldExpanded.contains) && {
+        val amount = FractionPermLiteral(viper.silver.utility.Common.Rational(1, 1000))
+        val witnessed = perms.replace(wildcards, wildcards.map(_ => amount))
+        v.decider.check(
+          Forall(qvars, Implies(And(condition, held !== NoPerm), PermLess(witnessed, held)), Nil),
+          Verifier.config.checkTimeout(), analysisInfos)
+      }
+    }
   }
 
   private def createPermissionConstraintAndDepletedCheck(codomainQVars: Seq[Var], /* rs := r_1, ..., r_m */

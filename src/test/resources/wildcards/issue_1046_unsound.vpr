@@ -1,0 +1,48 @@
+// Any copyright is dedicated to the Public Domain.
+// http://creativecommons.org/publicdomain/zero/1.0/
+
+// Infinitely many locations whose amounts have no positive lower bound: no single wildcard amount fits.
+
+predicate Q(p: Perm)
+predicate P() { forall p: Perm :: none < p ==> acc(Q(p)) }
+
+method exhaleWildcard()
+  requires forall p: Perm :: none < p ==> acc(Q(p), p)
+{
+  //:: ExpectedOutput(exhale.failed:insufficient.permission)
+  exhale forall p: Perm :: none < p ==> acc(Q(p), wildcard)
+  var k: Perm := write - perm(Q(write))
+  assert perm(Q(k / 2)) < none
+  assert false
+}
+
+method foldWildcard()
+  requires forall p: Perm :: none < p ==> acc(Q(p), p)
+{
+  //:: ExpectedOutput(fold.failed:insufficient.permission)
+  fold acc(P(), wildcard)
+  var k: Perm := perm(P())
+  assert perm(Q(k / 2)) < none
+  assert false
+}
+
+method callee()
+  requires forall p: Perm :: none < p ==> acc(Q(p), wildcard)
+
+method callWildcard()
+  requires forall p: Perm :: none < p ==> acc(Q(p), p)
+{
+  //:: ExpectedOutput(call.precondition:insufficient.permission)
+  callee()
+  var k: Perm := write - perm(Q(write))
+  assert perm(Q(k / 2)) < none
+  assert false
+}
+
+// Only one of the disjuncts is bounded
+method halfBoundedDisjunction()
+  requires forall p: Perm :: none < p ==> acc(Q(p), p)
+{
+  //:: ExpectedOutput(exhale.failed:insufficient.permission)
+  exhale forall p: Perm :: p == write || (none < p && p < write) ==> acc(Q(p), wildcard)
+}

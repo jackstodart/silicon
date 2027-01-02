@@ -1,0 +1,64 @@
+// Any copyright is dedicated to the Public Domain.
+// http://creativecommons.org/publicdomain/zero/1.0/
+
+// A small enough wildcard amount exists in all of these methods.
+
+field f: Int
+predicate Q(p: Perm)
+function amt(i: Int): Perm
+  ensures result > none
+function big(r: Ref): Perm
+  ensures result > 1/2
+
+method uniform(xs: Seq[Ref])
+  requires forall i: Int, j: Int :: 0 <= i < j < |xs| ==> xs[i] != xs[j]
+  requires forall i: Int :: 0 <= i < |xs| ==> acc(xs[i].f, 1/2)
+{
+  exhale forall i: Int :: 0 <= i < |xs| ==> acc(xs[i].f, wildcard)
+  exhale forall i: Int :: 0 <= i < |xs| ==> acc(xs[i].f, wildcard)
+}
+method varyingRange(xs: Seq[Ref])
+  requires forall i: Int, j: Int :: 0 <= i < j < |xs| ==> xs[i] != xs[j]
+  requires forall i: Int :: 0 <= i < |xs| ==> acc(xs[i].f, amt(i))
+{
+  exhale forall i: Int :: 0 <= i < |xs| ==> acc(xs[i].f, wildcard)
+}
+method finiteSet(s: Set[Perm])
+  requires forall p: Perm :: none < p && p in s ==> acc(Q(p), p)
+{
+  exhale forall p: Perm :: none < p && p in s ==> acc(Q(p), wildcard)
+}
+method infiniteUniform()
+  requires forall r: Ref :: acc(r.f, 1/2)
+{
+  exhale forall r: Ref :: acc(r.f, wildcard)
+}
+method infiniteBounded()
+  requires forall r: Ref :: acc(r.f, big(r))
+{
+  exhale forall r: Ref :: acc(r.f, wildcard)
+}
+
+function amtR(r: Ref): Perm
+  ensures result > none
+domain Arr { function loc(a: Arr, i: Int): Ref
+  function inv(r: Ref): Int
+  axiom { forall a: Arr, i: Int :: {loc(a,i)} inv(loc(a,i)) == i } }
+
+method refSet(s: Set[Ref])
+  requires forall r: Ref :: r in s ==> acc(r.f, amtR(r))
+{ exhale forall r: Ref :: r in s ==> acc(r.f, wildcard)
+  exhale forall r: Ref :: r in s ==> acc(r.f, wildcard) }
+
+method conditional(a: Arr, n: Int, b: Bool)
+  requires forall i: Int :: 0 <= i && i < n ==> acc(loc(a,i).f, i == 3 ? 1/3 : (b ? 1/2 : write))
+{ exhale forall i: Int :: 0 <= i && i < n ==> acc(loc(a,i).f, wildcard)
+  exhale forall i: Int :: 0 <= i && i < n && i != 2 ==> acc(loc(a,i).f, wildcard) }
+
+method disjunct(a: Arr, n: Int)
+  requires forall i: Int :: (0 <= i && i < n) || i == -5 ==> acc(loc(a,i).f, amt(i))
+{ exhale forall i: Int :: (0 <= i && i < n) || i == -5 ==> acc(loc(a,i).f, wildcard) }
+
+method subsetOfInfinite(a: Arr, n: Int)
+  requires forall i: Int :: acc(loc(a,i).f, amt(i))
+{ exhale forall i: Int :: 0 <= i && i < n ==> acc(loc(a,i).f, wildcard) }
