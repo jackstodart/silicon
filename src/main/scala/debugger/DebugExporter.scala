@@ -294,7 +294,7 @@ class Translator(val obl: ProofObligation, val filename: String) {
       val fieldLength = program.fields.map(_.name.length).max
       for (fld <- program.fields) {
         val nameString = padString(fld.name, fieldLength)
-        val notation = s"(\"_:_\\<cdot>${fld.name}\" [1000, 1000] 999)"
+        val notation = s"(\"_:_\\<cdot>${escapeMixfix(fld.name)}\" [1000, 1000] 999)"
         strings += s"  fixes $nameString :: \"Heap $FN_ARR ref $FN_ARR ${translateType(fld.typ)}\" $notation"
       }
       strings += "\n"
@@ -363,15 +363,18 @@ class Translator(val obl: ProofObligation, val filename: String) {
   }
 
   private def defineFunction(fn: ast.Function): Unit = {
-    val argString = (if (fn.isPure) "" else "h ") + fn.formalArgs.map(_.name).mkString(" ")
+    val args = fn.formalArgs.map(_.name)
+    def fnApp(name: String, heap: String = "h"): String =
+      functionApp(name, if (fn.isPure) None else Some(heap), args)
+    val fnString = fnApp(fn.name)
     val argStringWTypes = argStringWithTypes(fn.formalArgs, !fn.isPure)
-    val preString = if (fn.pres.nonEmpty) s"${fn.name}_pre $argString $META_ARR " else ""
+    val preString = if (fn.pres.nonEmpty) s"${fnApp(fn.name + "_pre")} $META_ARR " else ""
 
     // TODO: Pure functions can define their preconditions
     // Translate function body
     if (fn.body.isDefined) {
       val fnRHS = translateExp(fn.body.get, heap = "h")
-      strings += s"  assumes ${fn.name}_def: \"$preString${fn.name} $argString \\<equiv>\n    $fnRHS\""
+      strings += s"  assumes ${fn.name}_def: \"$preString$fnString \\<equiv>\n    $fnRHS\""
 
       // Translate internal function calls
       getPrecPropagationExp(fn, obl.s.program) match {
@@ -383,18 +386,17 @@ class Translator(val obl: ProofObligation, val filename: String) {
     // Postconditions
     if (fn.posts.nonEmpty) {
       strings += s"  assumes ${fn.name}_posts: \"\\<And>$argStringWTypes. $preString"
-      val postStrings = fn.posts.map(translateExp(_, heap = "h", parenthesisLevel = 35, resultString = Some(s"${fn.name} $argString")))
+      val postStrings = fn.posts.map(translateExp(_, heap = "h", parenthesisLevel = 35, resultString = Some(fnString)))
       val combined = "    " + postStrings.mkString("\n    \\<and> ")
       strings += combined + "\""
     }
     // Framing axioms
     if (!fn.isPure) {
-      val argString2 = "h'" + argString.drop(1)
       val footprint = fn.pres.filter(!_.isPure).map(translateExp(_, heap = "h", parenthesisLevel = 10, isFrameAxiom = true)).mkString(" \\<and> ")
       strings += s"  assumes ${fn.name}_framing: \"" +
-        s"${fn.name}_pre $argString \\<and> ${fn.name}_pre $argString2"
+        s"${fnApp(fn.name + "_pre")} \\<and> ${fnApp(fn.name + "_pre", "h'")}"
       strings += s"    \\<and> $footprint"
-      strings += s"    $META_ARR ${fn.name} $argString = ${fn.name} $argString2\""
+      strings += s"    $META_ARR $fnString = ${fnApp(fn.name, "h'")}\""
     }
   }
 
@@ -671,9 +673,9 @@ class Translator(val obl: ProofObligation, val filename: String) {
         // whereas dropping an assumption only weakens the lemma.
         if (function.pres.nonEmpty && heapLabelMap.contains(label)) {
           val heap = heapName(label)
-          val domHeap = if (!function.isPure) heap + " " else ""
+          val heapPrefix = Option.when(!function.isPure)(heap)
           val args = debugPre.finalArgs.get.map(translateExp(_, heap = heap, parenthesisLevel = 100, renames = renames))
-          recordPC(s"${debugPre.funExp.funcname}_pre $domHeap" + args.mkString(" "))
+          recordPC(functionApp(debugPre.funExp.funcname + "_pre", heapPrefix, args))
         }
       case quantifier: DebugQuantifier =>
         val varRenames = quantifier.qvars.map(v => (v.toString, v.toString.takeWhile(c => c != '@' && c != '$')))
@@ -742,8 +744,8 @@ class Translator(val obl: ProofObligation, val filename: String) {
               else if (f.isPure)
                 wrap(s"${safeId(applicable.id)}" + args.tail.map(" " + rec(_, 100)).mkString(""), 100)
               else {
-                val heapLabelString = ??? // TODO
-                wrap(s"${safeId(applicable.id)} $heapLabelString " + args.tail.map(rec(_, 100)).mkString(" "), 100)
+                val heapLabelString: String = ??? // TODO
+                wrap(functionApp(safeId(applicable.id), Some(heapLabelString), args.tail.map(rec(_, 100))), 100)
               }
           }
         }
@@ -939,13 +941,13 @@ class Translator(val obl: ProofObligation, val filename: String) {
         }
 
       case ast.FuncApp(funcname, args) =>
-        // Add implicit heap argument for heap-dep functions
+        // Heap-dependent functions are prefixed with their heap
         val og_fn = funcname.takeWhile(c => c != '$' && c != '%')
         val maybeHeap = obl.s.program.findFunctionOptionally(og_fn) match {
-          case None => ""
-          case Some(fn) => if (fn.isPure) "" else " " + heap
+          case Some(fn) if !fn.isPure => Some(heap)
+          case _ => None
         }
-        wrap(safeString(funcname) + maybeHeap + args.map(a => " " + wrap(rec(a, 100), 100)).mkString(""), 100)
+        wrap(functionApp(safeString(funcname), maybeHeap, args.map(rec(_, 100))), 100)
       case ast.DomainFuncApp(funcname, args, _) =>
         wrap(funcname + " " + args.map(rec(_, 100)).mkString(" "), 100)
       case ast.FieldAccess(rcv, field) =>
@@ -1056,14 +1058,31 @@ object ExportUtils {
     }
   }
 
-  // returns "fn_name :: args* => result", with optional _pre suffix, and heap argument
+  // Escapes a name for use in a mixfix template, where "_" is an argument slot unless it is quoted
+  def escapeMixfix(name: String): String = name.replace("_", "'_")
+
+  // returns "fn_name :: args* => result", with optional _pre suffix, and heap argument with its prefix notation
   def functionType(fn: ast.FuncLike, isPrecondition: Boolean = false, isHeapDep: Boolean = false): String = {
     val name = if (isPrecondition) fn.name + "_pre" else fn.name
     val maybeHeap = if (isHeapDep) s"Heap $FN_ARR " else ""
     val argString = fn.formalArgs.map(a => translateType(a.typ) + s" $FN_ARR ").mkString("")
     val typeString = if (isPrecondition) "bool" else translateType(fn.typ)
-    name + " :: \"" + maybeHeap + argString + typeString + "\""
+    val maybeNotation = if (isHeapDep) " " + functionNotation(name) else ""
+    name + " :: \"" + maybeHeap + argString + typeString + "\"" + maybeNotation
   }
+
+  // Defines notation for heap-dependent functions in Isabelle: `heap:foo`, which is then applied as usual.
+  // The priority is 1000 since Isabelle requires that of a term in function position.
+  // The quote-space splits ":" and the name into separate tokens, without printing a space. As a single token,
+  // ":foo" would also match the start of other names, e.g. the receiver in `heap:fool\<cdot>f`.
+  // This reserves the name, so the function can't be written without its heap prefix.
+  def functionNotation(name: String): String =
+    s"(\"_:' ${escapeMixfix(name)}\" [1000] 1000)"
+
+  // Function application, using the notation from functionNotation if there is a heap: `heap:foo arg1 ... argN`.
+  // NOTE: The heap and args must be atomic, so callers should translate the args with parenthesisLevel 100.
+  def functionApp(name: String, heap: Option[String], args: Seq[String]): String =
+    (heap.map(h => s"$h:$name").getOrElse(name) +: args).mkString(" ")
 
   // NOTE: Heap and ref must be atomic (priority 1000), so callers should translate the ref with parenthesisLevel 100.
   def fieldAccess(field: String, heap: String, ref: String): String =
@@ -1073,7 +1092,7 @@ object ExportUtils {
   def predicateNotation(pred: ast.Predicate): String = {
     val argSlots = pred.formalArgs.map(_ => "_").mkString(",/ ")
     val priorities = (1000 +: pred.formalArgs.map(_ => 0)).mkString(", ")
-    s"(\"_:${pred.name}'($argSlots')\" [$priorities] 999)"
+    s"(\"_:${escapeMixfix(pred.name)}'($argSlots')\" [$priorities] 999)"
   }
 
   // Predicate instance using the notation declared in declarePredicate: `heap:P(arg1, ..., argN)`.
